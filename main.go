@@ -1,0 +1,1560 @@
+// Tesen: standalone lightweight Docker manager (single
+// binary + embedded page, Docker API over /var/run/docker.sock).
+// Independent from Tesea: own admin password (first-run setup),
+// own session cookie. Admin-only surface.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	_ "embed"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const version = "0.7.7"
+
+//go:embed index.html
+var indexHTML string
+
+var (
+	dataDir  = env("DATA_DIR", "/data")
+	sockPath = env("DOCKER_SOCK", "/var/run/docker.sock")
+	selfName = env("SELF_NAME", "tesen")
+)
+
+func env(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+// ---------- auth ----------
+type authState struct {
+	Salt   string `json:"salt"`
+	Hash   string `json:"hash"`
+	Secret string `json:"secret"`
+	// Epoch revokes sessions: logout / password change bump it,
+	// so previously issued cookies stop validating (P1-4).
+	Epoch int64 `json:"epoch,omitempty"`
+}
+
+// sessionEpoch mirrors auth.Epoch for lock-free reads in sessionToken.
+var sessionEpoch atomic.Int64
+
+// authSecret mirrors auth.Secret so sessionToken never needs authMu
+// (setup calls setSession while holding it — locking there deadlocks).
+var authSecret atomic.Value // string
+
+var (
+	authMu sync.Mutex
+	auth   *authState
+	// simple login throttle
+	loginMu    sync.Mutex
+	loginFails = map[string][]time.Time{}
+)
+
+func authFile() string { return filepath.Join(dataDir, "auth.json") }
+
+func loadAuth() {
+	raw, err := os.ReadFile(authFile())
+	if err != nil {
+		return
+	}
+	var a authState
+	if json.Unmarshal(raw, &a) == nil && a.Hash != "" {
+		auth = &a
+		sessionEpoch.Store(a.Epoch)
+		authSecret.Store(a.Secret)
+	}
+}
+
+func saveAuth(a *authState) error {
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return err
+	}
+	raw, _ := json.Marshal(a)
+	return os.WriteFile(authFile(), raw, 0o600)
+}
+
+func hashPw(salt, pw string) string {
+	h := sha256.Sum256([]byte(salt + "\x00" + pw))
+	// cheap stretching
+	for i := 0; i < 100000; i++ {
+		h = sha256.Sum256(h[:])
+	}
+	return hex.EncodeToString(h[:])
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+func sessionToken() string {
+	secret, _ := authSecret.Load().(string)
+	mac := hmac.New(sha256.New, []byte(secret))
+	fmt.Fprintf(mac, "session:%d", sessionEpoch.Load())
+	return hex.EncodeToString(mac.Sum(nil))
+}
+
+func authed(r *http.Request) bool {
+	authMu.Lock()
+	ready := auth != nil
+	authMu.Unlock()
+	if !ready {
+		return false
+	}
+	c, err := r.Cookie("td_session")
+	if err != nil || c.Value == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(sessionToken())) == 1
+}
+
+// revokeSessions bumps the epoch and persists it; old cookies die.
+func revokeSessions() error {
+	authMu.Lock()
+	defer authMu.Unlock()
+	if auth == nil {
+		return nil
+	}
+	auth.Epoch++
+	sessionEpoch.Store(auth.Epoch)
+	return saveAuth(auth)
+}
+
+// clientIP strips the source port (login throttle key, P1-4).
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+func shortID(id string) string {
+	id = strings.TrimPrefix(id, "sha256:")
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+func containerName(c containerListItem) string {
+	if len(c.Names) > 0 {
+		return strings.TrimPrefix(c.Names[0], "/")
+	}
+	return ""
+}
+
+func requireAuth(fn http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !authed(r) {
+			writeJSON(w, 401, map[string]any{"error": "未登录"})
+			return
+		}
+		fn(w, r)
+	}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// readJSON decodes the request body; on failure it writes 400/413
+// and returns false — callers must not persist anything then (P1-2).
+func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
+	return readJSONLimit(w, r, v, 1<<20)
+}
+
+func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, limit)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(v); err != nil {
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeJSON(w, 413, map[string]any{"error": fmt.Sprintf("请求过大（上限 %d MB）", limit>>20)})
+		} else {
+			writeJSON(w, 400, map[string]any{"error": "请求 JSON 不合法: " + err.Error()})
+		}
+		return false
+	}
+	return true
+}
+
+// ---------- docker API ----------
+var dockerClient = &http.Client{
+	Transport: &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 10 * time.Second}
+			return d.DialContext(ctx, "unix", sockPath)
+		},
+		IdleConnTimeout:     90 * time.Second,
+		MaxIdleConnsPerHost: 8,
+	},
+}
+
+// registryClient bounds registry manifest/token calls (P3).
+var registryClient = &http.Client{Timeout: 30 * time.Second}
+
+func dockerDo(ctx context.Context, method, path string, body io.Reader) (int, []byte, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		// Bound every Docker call; image pulls get the long leash.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, method, "http://docker"+path, body)
+	if err != nil {
+		return 0, nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := dockerClient.Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return resp.StatusCode, raw, err
+}
+
+func dockerJSON(ctx context.Context, method, path string, body any, out any) error {
+	var rd io.Reader
+	if body != nil {
+		raw, _ := json.Marshal(body)
+		rd = bytes.NewReader(raw)
+	}
+	code, raw, err := dockerDo(ctx, method, path, rd)
+	if err != nil {
+		return err
+	}
+	if code >= 300 {
+		return fmt.Errorf("docker %s %s: %s", method, path, strings.TrimSpace(string(raw)))
+	}
+	if out != nil && len(raw) > 0 {
+		return json.Unmarshal(raw, out)
+	}
+	return nil
+}
+
+type containerListItem struct {
+	ID      string   `json:"Id"`
+	Names   []string `json:"Names"`
+	Image   string   `json:"Image"`
+	ImageID string   `json:"ImageID"`
+	State   string   `json:"State"`
+	Status  string   `json:"Status"`
+	Created int64    `json:"Created"`
+	Ports   []struct {
+		PrivatePort int    `json:"PrivatePort"`
+		PublicPort  int    `json:"PublicPort"`
+		Type        string `json:"Type"`
+		IP          string `json:"IP"`
+	} `json:"Ports"`
+}
+
+type containerInspect struct {
+	ID      string `json:"Id"`
+	Name    string `json:"Name"`
+	Image   string `json:"Image"`
+	LogPath string `json:"LogPath"`
+	State struct {
+		Status    string `json:"Status"`
+		Running   bool   `json:"Running"`
+		StartedAt string `json:"StartedAt"`
+		Health    *struct {
+			Status string `json:"Status"`
+		} `json:"Health"`
+	} `json:"State"`
+	Config     json.RawMessage `json:"Config"`
+	HostConfig struct {
+		NanoCpus   int64           `json:"NanoCpus"`
+		Memory     int64           `json:"Memory"`
+		RestartPol json.RawMessage `json:"RestartPolicy"`
+		Raw        json.RawMessage `json:"-"`
+	} `json:"HostConfig"`
+	NetworkSettings struct {
+		Networks map[string]json.RawMessage `json:"Networks"`
+	} `json:"NetworkSettings"`
+	rawHostConfig json.RawMessage
+}
+
+func inspect(ctx context.Context, id string) (*containerInspect, map[string]any, error) {
+	code, raw, err := dockerDo(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if code >= 300 {
+		return nil, nil, fmt.Errorf("inspect %s: %d %s", id, code, strings.TrimSpace(string(raw)))
+	}
+	var ci containerInspect
+	if err := json.Unmarshal(raw, &ci); err != nil {
+		return nil, nil, err
+	}
+	var full map[string]any
+	_ = json.Unmarshal(raw, &full)
+	if hc, ok := full["HostConfig"]; ok {
+		ci.rawHostConfig, _ = json.Marshal(hc)
+	}
+	return &ci, full, nil
+}
+
+type statsResp struct {
+	CPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+		OnlineCPUs     int    `json:"online_cpus"`
+	} `json:"cpu_stats"`
+	PreCPUStats struct {
+		CPUUsage struct {
+			TotalUsage uint64 `json:"total_usage"`
+		} `json:"cpu_usage"`
+		SystemCPUUsage uint64 `json:"system_cpu_usage"`
+	} `json:"precpu_stats"`
+	Networks map[string]struct {
+		RxBytes uint64 `json:"rx_bytes"`
+		TxBytes uint64 `json:"tx_bytes"`
+	} `json:"networks"`
+	BlkioStats struct {
+		IoServiceBytesRecursive []struct {
+			Op    string `json:"op"`
+			Value uint64 `json:"value"`
+		} `json:"io_service_bytes_recursive"`
+	} `json:"blkio_stats"`
+	MemoryStats struct {
+		Usage uint64 `json:"usage"`
+		Limit uint64 `json:"limit"`
+		Stats struct {
+			InactiveFile uint64 `json:"inactive_file"`
+		} `json:"stats"`
+	} `json:"memory_stats"`
+}
+
+func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, memLimit, netRx, netTx, blkRead, blkWrite uint64) {
+	var st statsResp
+	if err := dockerJSON(ctx, "GET", "/containers/"+id+"/stats?stream=false", nil, &st); err != nil {
+		return 0, 0, 0, 0, 0, 0, 0
+	}
+	cpuDelta := float64(st.CPUStats.CPUUsage.TotalUsage) - float64(st.PreCPUStats.CPUUsage.TotalUsage)
+	sysDelta := float64(st.CPUStats.SystemCPUUsage) - float64(st.PreCPUStats.SystemCPUUsage)
+	if sysDelta > 0 && cpuDelta > 0 {
+		n := st.CPUStats.OnlineCPUs
+		if n == 0 {
+			n = 1
+		}
+		cpuPct = cpuDelta / sysDelta * float64(n) * 100
+	}
+	memUsed = st.MemoryStats.Usage
+	if st.MemoryStats.Stats.InactiveFile < memUsed {
+		memUsed -= st.MemoryStats.Stats.InactiveFile
+	}
+	for _, n := range st.Networks {
+		netRx += n.RxBytes
+		netTx += n.TxBytes
+	}
+	for _, b := range st.BlkioStats.IoServiceBytesRecursive {
+		switch strings.ToLower(b.Op) {
+		case "read":
+			blkRead += b.Value
+		case "write":
+			blkWrite += b.Value
+		}
+	}
+	return cpuPct, memUsed, st.MemoryStats.Limit, netRx, netTx, blkRead, blkWrite
+}
+
+func apiContainers(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var list []containerListItem
+	if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &list); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	var info struct {
+		NCPU int `json:"NCPU"`
+	}
+	_ = dockerJSON(ctx, "GET", "/info", nil, &info)
+	type out struct {
+		ID          string   `json:"id"`
+		Name        string   `json:"name"`
+		Image       string   `json:"image"`
+		State       string   `json:"state"`
+		Status      string   `json:"status"`
+		Health      string   `json:"health,omitempty"`
+		StartedAt   string   `json:"started_at,omitempty"`
+		Ports       []string `json:"ports"`
+		CPUPct      float64  `json:"cpu_pct"`
+		MemUsed     uint64   `json:"mem_used"`
+		MemLimit    uint64   `json:"mem_limit"`
+		MemLimitEff uint64   `json:"mem_limit_eff"`
+		CPULimit    float64  `json:"cpu_limit"`
+		NetRx       uint64   `json:"net_rx"`
+		NetTx       uint64   `json:"net_tx"`
+		BlkRead     uint64   `json:"blk_read"`
+		BlkWrite    uint64   `json:"blk_write"`
+		Self        bool     `json:"self"`
+	}
+	results := make([]out, len(list))
+	var wg sync.WaitGroup
+	var totalNano int64
+	var mu sync.Mutex
+	sem := make(chan struct{}, 6) // bound Docker fan-out (0.04 CPU cap)
+	for i, c := range list {
+		wg.Add(1)
+		go func(i int, c containerListItem) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			name := containerName(c)
+			o := out{ID: shortID(c.ID), Name: name, Image: c.Image, State: c.State,
+				Status: c.Status, Ports: []string{}, Self: name == selfName}
+			seen := map[string]bool{}
+			for _, p := range c.Ports {
+				if p.PublicPort > 0 {
+					s := fmt.Sprintf("%d→%d/%s", p.PublicPort, p.PrivatePort, p.Type)
+					if p.IP != "" && p.IP != "0.0.0.0" && p.IP != "::" {
+						s = p.IP + ":" + s
+					}
+					// Dedupe by display string: IPv4+IPv6 wildcard
+					// bindings render identically (18080 twice).
+					if seen[s] {
+						continue
+					}
+					seen[s] = true
+					o.Ports = append(o.Ports, s)
+				}
+			}
+			sort.Strings(o.Ports)
+			if ci, _, err := inspect(ctx, c.ID); err == nil {
+				o.StartedAt = ci.State.StartedAt
+				if ci.State.Health != nil {
+					o.Health = ci.State.Health.Status
+				}
+				o.CPULimit = float64(ci.HostConfig.NanoCpus) / 1e9
+				o.MemLimit = uint64(ci.HostConfig.Memory)
+				mu.Lock()
+				totalNano += ci.HostConfig.NanoCpus
+				mu.Unlock()
+			}
+			if c.State == "running" {
+				o.CPUPct, o.MemUsed, o.MemLimitEff, o.NetRx, o.NetTx, o.BlkRead, o.BlkWrite = containerStats(ctx, c.ID)
+			}
+			results[i] = o
+		}(i, c)
+	}
+	wg.Wait()
+	sort.Slice(results, func(i, j int) bool { return results[i].Name < results[j].Name })
+	totalCores := float64(totalNano) / 1e9
+	pct := 0.0
+	if info.NCPU > 0 {
+		pct = totalCores / float64(info.NCPU) * 100
+	}
+	writeJSON(w, 200, map[string]any{
+		"containers": results, "ncpu": info.NCPU,
+		"cpu_limit_total": totalCores, "cpu_limit_pct": pct,
+		"over_limit": pct > 29,
+	})
+}
+
+func apiContainerAction(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	action := r.PathValue("action")
+	if action != "start" && action != "stop" && action != "restart" {
+		writeJSON(w, 400, map[string]any{"error": "未知操作"})
+		return
+	}
+	ctx := r.Context()
+	ci, _, err := inspect(ctx, id)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	name := strings.TrimPrefix(ci.Name, "/")
+	path := "/containers/" + url.PathEscape(id) + "/" + action
+	if action != "start" {
+		path += "?t=10"
+	}
+	code, raw, err := dockerDo(ctx, "POST", path, nil)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	if code >= 300 && code != 304 {
+		writeJSON(w, 502, map[string]any{"error": strings.TrimSpace(string(raw))})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "action": action})
+}
+
+type logLine struct {
+	TS     string `json:"ts,omitempty"`
+	Stream string `json:"stream,omitempty"` // stdout | stderr | ""
+	Text   string `json:"text"`
+}
+
+var logTSRe = regexp.MustCompile(`^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?)\s?(.*)$`)
+
+// App-level timestamp at the start of the message (duplicates the Docker
+// timestamp column) — stripped so only the local-time column remains.
+var logDupTSRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+`)
+
+// parseLogLines turns demuxed segments into structured lines, splitting the
+// Docker RFC3339 timestamp prefix off each line.
+func parseLogLines(segs []logLine) []logLine {
+	out := []logLine{}
+	var buf strings.Builder
+	bufStream := ""
+	flush := func() {
+		line := strings.TrimSuffix(buf.String(), "\r")
+		buf.Reset()
+		ts, text := "", line
+		if m := logTSRe.FindStringSubmatch(line); m != nil {
+			ts, text = m[1], logDupTSRe.ReplaceAllString(m[2], "")
+		}
+		out = append(out, logLine{TS: ts, Stream: bufStream, Text: text})
+	}
+	for _, seg := range segs {
+		rest := seg.Text
+		for {
+			i := strings.IndexByte(rest, '\n')
+			if i < 0 {
+				if buf.Len() == 0 {
+					bufStream = seg.Stream
+				}
+				buf.WriteString(rest)
+				break
+			}
+			if buf.Len() == 0 {
+				bufStream = seg.Stream
+			}
+			buf.WriteString(rest[:i])
+			flush()
+			rest = rest[i+1:]
+		}
+	}
+	if buf.Len() > 0 {
+		flush()
+	}
+	// Drop a single trailing empty line (final newline artefact).
+	if n := len(out); n > 0 && out[n-1].Text == "" && out[n-1].TS == "" {
+		out = out[:n-1]
+	}
+	return out
+}
+
+func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	tailN, err := strconv.Atoi(r.URL.Query().Get("tail"))
+	if err != nil || tailN <= 0 {
+		tailN = 500
+	}
+	if tailN > 2000 { // clamp 1-2000 (P3)
+		tailN = 2000
+	}
+	tail := strconv.Itoa(tailN)
+	ctx := r.Context()
+	ci, full, err := inspect(ctx, id)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	tty := false
+	if cfg, ok := full["Config"].(map[string]any); ok {
+		tty, _ = cfg["Tty"].(bool)
+	}
+	_ = ci
+	code, raw, err := dockerDo(ctx, "GET",
+		"/containers/"+url.PathEscape(id)+"/logs?stdout=1&stderr=1&timestamps=1&tail="+tail, nil)
+	if err != nil || code >= 300 {
+		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("日志读取失败 %d %s", code, strings.TrimSpace(string(raw)))})
+		return
+	}
+	var segs []logLine
+	if tty {
+		segs = []logLine{{Text: ansiRe.ReplaceAllString(string(raw), "")}}
+	} else {
+		segs = demuxLogSegments(raw)
+		for i := range segs {
+			segs[i].Text = ansiRe.ReplaceAllString(segs[i].Text, "")
+		}
+	}
+	lines := parseLogLines(segs)
+	var b strings.Builder
+	for _, l := range lines {
+		if l.TS != "" {
+			b.WriteString(l.TS)
+			b.WriteByte(' ')
+		}
+		b.WriteString(l.Text)
+		b.WriteByte('\n')
+	}
+	writeJSON(w, 200, map[string]any{"logs": b.String(), "lines": lines})
+}
+
+// demuxLogSegments strips Docker's 8-byte multiplexed stream headers,
+// keeping the stdout/stderr origin of each frame.
+func demuxLogSegments(raw []byte) []logLine {
+	var segs []logLine
+	for len(raw) >= 8 {
+		typ := raw[0]
+		size := int(raw[4])<<24 | int(raw[5])<<16 | int(raw[6])<<8 | int(raw[7])
+		raw = raw[8:]
+		if size > len(raw) {
+			size = len(raw)
+		}
+		stream := ""
+		switch typ {
+		case 1:
+			stream = "stdout"
+		case 2:
+			stream = "stderr"
+		}
+		segs = append(segs, logLine{Stream: stream, Text: string(raw[:size])})
+		raw = raw[size:]
+	}
+	if len(segs) == 0 && len(raw) > 0 {
+		return []logLine{{Text: string(raw)}}
+	}
+	return segs
+}
+
+// demuxLogs is the plain-text form (TG /logs command).
+func demuxLogs(raw []byte) string {
+	var b strings.Builder
+	for _, seg := range demuxLogSegments(raw) {
+		b.WriteString(seg.Text)
+	}
+	return b.String()
+}
+
+var dockerLogRoot = env("DOCKER_LOG_ROOT", "/docker-containers")
+var logPathRe = regexp.MustCompile(`^/.*/containers/([0-9a-f]{64})/([0-9a-f]{64})-json\.log$`)
+
+// apiContainerLogsClear truncates the container's json-file log on the host
+// (mounted at DOCKER_LOG_ROOT) and removes rotated copies. The container
+// keeps running; Docker appends new entries after the truncation point.
+// Path is strictly validated against the inspected container id.
+func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ci, _, err := inspect(r.Context(), id)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	m := logPathRe.FindStringSubmatch(ci.LogPath)
+	if m == nil || m[1] != ci.ID || m[2] != ci.ID {
+		writeJSON(w, 400, map[string]any{"error": "该容器日志不是 json-file 文件，无法清空（LogPath: " + ci.LogPath + "）"})
+		return
+	}
+	dir := filepath.Join(dockerLogRoot, ci.ID)
+	main := filepath.Join(dir, ci.ID+"-json.log")
+	fi, err := os.Stat(main)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": "日志文件不可达（未挂载宿主机 containers 目录？）: " + err.Error()})
+		return
+	}
+	cleared := fi.Size()
+	f, err := os.OpenFile(main, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": "截断日志失败: " + err.Error()})
+		return
+	}
+	_ = f.Close()
+	rotated := 0
+	if ents, err := os.ReadDir(dir); err == nil {
+		for _, e := range ents {
+			if strings.HasPrefix(e.Name(), ci.ID+"-json.log.") {
+				if st, err := e.Info(); err == nil {
+					cleared += st.Size()
+				}
+				if os.Remove(filepath.Join(dir, e.Name())) == nil {
+					rotated++
+				}
+			}
+		}
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared_bytes": cleared, "rotated_removed": rotated,
+		"name": strings.TrimPrefix(ci.Name, "/")})
+}
+
+
+// networkHasUserSubnet reports whether the network's IPAM has a
+// user-configured subnet. Docker rejects user-specified endpoint IPs
+// ("invalid endpoint settings: user specified IP address is supported
+// only when connecting to networks with user configured subnets") on
+// auto-subnet networks such as a plain compose *_default network, so
+// static IPs are only preserved when this is true. Note an
+// auto-assigned subnet also shows up in IPAM.Config, so this check
+// alone cannot tell user-configured from auto (fbz_default proves
+// it); the create/connect retry-without-IPAMConfig below is the
+// authoritative fallback. On any doubt the IP is dropped (container
+// gets a fresh DHCP address) rather than failing the recreate.
+func networkHasUserSubnet(ctx context.Context, name string) bool {
+	var nw struct {
+		IPAM struct {
+			Config []struct {
+				Subnet string `json:"Subnet"`
+			} `json:"Config"`
+		} `json:"IPAM"`
+	}
+	if err := dockerJSON(ctx, "GET", "/networks/"+url.PathEscape(name), nil, &nw); err != nil {
+		return false
+	}
+	for _, c := range nw.IPAM.Config {
+		if c.Subnet != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// recreate: pull image, stop, rename old, create with same
+// Config/HostConfig, attach networks one by one (create only
+// accepts a single endpoint reliably), start, remove old.
+// Every step verifies the Docker status code; rollback failures
+// are reported as such, never as success (P1-5).
+func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ctx := r.Context()
+	ci, full, err := inspect(ctx, id)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	name := strings.TrimPrefix(ci.Name, "/")
+	if name == selfName {
+		writeJSON(w, 400, map[string]any{"error": "不能重建自身容器，请用 compose 更新"})
+		return
+	}
+	cfg, _ := full["Config"].(map[string]any)
+	image, _ := cfg["Image"].(string)
+	if image == "" {
+		writeJSON(w, 400, map[string]any{"error": "容器无镜像信息"})
+		return
+	}
+	if err := pullImage(ctx, image); err != nil {
+		writeJSON(w, 502, map[string]any{"error": "拉取失败: " + err.Error()})
+		return
+	}
+	wasRunning := ci.State.Running
+	if wasRunning {
+		code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/stop?t=15", nil)
+		if err != nil || (code >= 300 && code != 304) {
+			writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("停止旧容器失败 %d %s", code, strings.TrimSpace(string(raw)))})
+			return
+		}
+	}
+	oldName := name + "-old-" + strconv.FormatInt(time.Now().Unix(), 10)
+	if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/rename?name="+url.QueryEscape(oldName), nil); err != nil || code >= 300 {
+		note := ""
+		if wasRunning {
+			if c2, _, e2 := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/start", nil); e2 != nil || c2 >= 300 {
+				note = "；且旧容器重启失败，请手动启动"
+			}
+		}
+		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("改名失败 %d %s%s", code, strings.TrimSpace(string(raw)), note)})
+		return
+	}
+	// rollback restores the old container; returns "" on success or
+	// a description of what failed (old name kept for manual rescue).
+	rollback := func(msg string) {
+		var fails []string
+		if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/rename?name="+url.QueryEscape(name), nil); err != nil || code >= 300 {
+			fails = append(fails, fmt.Sprintf("改回原名失败 %d %s", code, strings.TrimSpace(string(raw))))
+		}
+		if wasRunning {
+			if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/start", nil); err != nil || (code >= 300 && code != 304) {
+				fails = append(fails, fmt.Sprintf("重启旧容器失败 %d %s", code, strings.TrimSpace(string(raw))))
+			}
+		}
+		if len(fails) == 0 {
+			writeJSON(w, 502, map[string]any{"error": msg + "（已回滚旧容器）"})
+		} else {
+			writeJSON(w, 502, map[string]any{"error": msg + "（回滚失败：" + strings.Join(fails, "；") +
+				"；旧容器现名为 " + oldName + "，请手动处理）"})
+		}
+	}
+	createBody := map[string]any{}
+	for k, v := range cfg {
+		createBody[k] = v
+	}
+	// Inspect Hostname is usually the old short ID; don't clone it.
+	if hn, _ := createBody["Hostname"].(string); hn == shortID(ci.ID) {
+		delete(createBody, "Hostname")
+	}
+	var hostCfg any
+	_ = json.Unmarshal(ci.rawHostConfig, &hostCfg)
+	createBody["HostConfig"] = hostCfg
+	// Networks: create carries only the first endpoint; the rest
+	// are connected afterwards, preserving aliases + static IP.
+	type netEp struct {
+		name string
+		ep   map[string]any
+	}
+	var nets []netEp
+	if ns, ok := full["NetworkSettings"].(map[string]any); ok {
+		if m, ok := ns["Networks"].(map[string]any); ok {
+			names := make([]string, 0, len(m))
+			for n := range m {
+				names = append(names, n)
+			}
+			sort.Strings(names)
+			for _, netName := range names {
+				ep := map[string]any{}
+				if netName != "host" && netName != "none" {
+					if em, ok := m[netName].(map[string]any); ok {
+						if aliases, ok := em["Aliases"].([]any); ok {
+							kept := []any{}
+							for _, a := range aliases {
+								as, _ := a.(string)
+								// Drop the old container's ID aliases.
+								if as == "" || as == shortID(ci.ID) || as == ci.ID {
+									continue
+								}
+								kept = append(kept, a)
+							}
+							if len(kept) > 0 {
+								ep["Aliases"] = kept
+							}
+						}
+						// Static IP only with a user-configured subnet:
+						// bridge / auto-subnet compose nets reject IPAMConfig IPs.
+						if netName != "bridge" && networkHasUserSubnet(ctx, netName) {
+							ipam := map[string]any{}
+							if ip, _ := em["IPAddress"].(string); ip != "" {
+								ipam["IPv4Address"] = ip
+							}
+							if ip6, _ := em["GlobalIPv6Address"].(string); ip6 != "" {
+								ipam["IPv6Address"] = ip6
+							}
+							if len(ipam) > 0 {
+								ep["IPAMConfig"] = ipam
+							}
+						}
+						if opts, ok := em["DriverOpts"]; ok && opts != nil {
+							ep["DriverOpts"] = opts
+						}
+					}
+				}
+				nets = append(nets, netEp{netName, ep})
+			}
+		}
+	}
+	if len(nets) > 0 {
+		createBody["NetworkingConfig"] = map[string]any{
+			"EndpointsConfig": map[string]any{nets[0].name: nets[0].ep},
+		}
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	createErr := dockerJSON(ctx, "POST", "/containers/create?name="+url.QueryEscape(name), createBody, &created)
+	if createErr != nil && strings.Contains(createErr.Error(), "user specified IP") {
+		// Auto-subnet network: Docker refuses the preserved static
+		// IP. Drop IPAMConfig from every endpoint and retry once;
+		// the new container gets a fresh DHCP address.
+		for i := range nets {
+			delete(nets[i].ep, "IPAMConfig")
+		}
+		if len(nets) > 0 {
+			createBody["NetworkingConfig"] = map[string]any{
+				"EndpointsConfig": map[string]any{nets[0].name: nets[0].ep},
+			}
+		}
+		created.ID = ""
+		createErr = dockerJSON(ctx, "POST", "/containers/create?name="+url.QueryEscape(name), createBody, &created)
+	}
+	if createErr != nil || created.ID == "" {
+		err := createErr
+		if err == nil {
+			err = fmt.Errorf("Docker 未返回新容器 ID")
+		}
+		rollback("创建失败: " + err.Error())
+		return
+	}
+	for _, ne := range nets[min(1, len(nets)):] {
+		body := map[string]any{"Container": created.ID, "EndpointConfig": ne.ep}
+		connErr := dockerJSON(ctx, "POST", "/networks/"+url.PathEscape(ne.name)+"/connect", body, nil)
+		if connErr != nil && strings.Contains(connErr.Error(), "user specified IP") {
+			delete(ne.ep, "IPAMConfig")
+			connErr = dockerJSON(ctx, "POST", "/networks/"+url.PathEscape(ne.name)+"/connect", body, nil)
+		}
+		if connErr != nil {
+			err := connErr
+			_, _, _ = dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(created.ID)+"?force=1", nil)
+			rollback("连接网络 " + ne.name + " 失败: " + err.Error())
+			return
+		}
+	}
+	if wasRunning {
+		if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(created.ID)+"/start", nil); err != nil || (code >= 300 && code != 304) {
+			_, _, _ = dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(created.ID)+"?force=1", nil)
+			rollback(fmt.Sprintf("启动失败 %d %s", code, strings.TrimSpace(string(raw))))
+			return
+		}
+	}
+	out := map[string]any{"ok": true, "name": name, "image": image}
+	if code, raw, err := dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(id)+"?force=1", nil); err != nil || code >= 300 {
+		out["warning"] = fmt.Sprintf("新容器已就绪，但旧容器 %s 删除失败 %d %s，请手动删除",
+			oldName, code, strings.TrimSpace(string(raw)))
+	}
+	writeJSON(w, 200, out)
+}
+
+func splitImageRef(ref string) (registry, repo, tag string) {
+	tag = "latest"
+	name := ref
+	if i := strings.Index(ref, "@"); i >= 0 {
+		// Digest-pinned ref img@sha256:... — the digest is the
+		// manifest reference, not a tag.
+		name, tag = ref[:i], ref[i+1:]
+	} else if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+		name, tag = ref[:i], ref[i+1:]
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > 1 && (strings.Contains(parts[0], ".") || strings.Contains(parts[0], ":") || parts[0] == "localhost") {
+		registry = parts[0]
+		repo = strings.Join(parts[1:], "/")
+	} else {
+		registry = "registry-1.docker.io"
+		repo = name
+		if !strings.Contains(repo, "/") {
+			repo = "library/" + repo
+		}
+	}
+	return
+}
+
+func pullImage(ctx context.Context, ref string) error {
+	var q url.Values
+	if strings.Contains(ref, "@") {
+		// Digest ref: pull by digest, no tag parameter (P1-5).
+		q = url.Values{"fromImage": {ref}}
+	} else {
+		_, _, tag := splitImageRef(ref)
+		name := ref
+		if i := strings.LastIndex(ref, ":"); i > strings.LastIndex(ref, "/") {
+			name = ref[:i]
+		}
+		q = url.Values{"fromImage": {name}, "tag": {tag}}
+	}
+	code, raw, err := dockerDo(ctx, "POST", "/images/create?"+q.Encode(), nil)
+	if err != nil {
+		return err
+	}
+	if code >= 300 {
+		return fmt.Errorf("%s", strings.TrimSpace(string(raw)))
+	}
+	// stream may carry error lines
+	for _, line := range strings.Split(string(raw), "\n") {
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) == nil {
+			if e, ok := m["error"].(string); ok && e != "" {
+				return fmt.Errorf("%s", e)
+			}
+		}
+	}
+	return nil
+}
+
+type imageItem struct {
+	ID          string   `json:"Id"`
+	RepoTags    []string `json:"RepoTags"`
+	RepoDigests []string `json:"RepoDigests"`
+	Size        int64    `json:"Size"`
+	Created     int64    `json:"Created"`
+}
+
+func apiImages(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var imgs []imageItem
+	if err := dockerJSON(ctx, "GET", "/images/json?all=0", nil, &imgs); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	var conts []containerListItem
+	if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &conts); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	used := map[string]bool{}
+	for _, c := range conts {
+		used[c.ImageID] = true
+	}
+	type out struct {
+		ID      string   `json:"id"`
+		Tags    []string `json:"tags"`
+		Digests []string `json:"digests,omitempty"`
+		Size    int64    `json:"size"`
+		Created int64    `json:"created"`
+		Used    bool     `json:"used"`
+	}
+	results := []out{}
+	for _, im := range imgs {
+		tags := []string{}
+		for _, t := range im.RepoTags {
+			if t != "" && t != "<none>:<none>" {
+				tags = append(tags, t)
+			}
+		}
+		if len(tags) == 0 {
+			tags = []string{"<none>:<none>"}
+		}
+		results = append(results, out{
+			ID: shortID(im.ID), Tags: tags,
+			Digests: im.RepoDigests, Size: im.Size, Created: im.Created,
+			Used: used[im.ID],
+		})
+	}
+	sort.Slice(results, func(i, j int) bool { return results[i].Created > results[j].Created })
+	writeJSON(w, 200, map[string]any{"images": results})
+}
+
+// remoteDigest queries the registry manifest digest for a ref.
+func remoteDigest(ctx context.Context, ref string) (string, error) {
+	registry, repo, tag := splitImageRef(ref)
+	manifestURL := "https://" + registry + "/v2/" + repo + "/manifests/" + tag
+	do := func(token string) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, "GET", manifestURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Accept", strings.Join([]string{
+			"application/vnd.docker.distribution.manifest.list.v2+json",
+			"application/vnd.oci.image.index.v1+json",
+			"application/vnd.docker.distribution.manifest.v2+json",
+			"application/vnd.oci.image.manifest.v1+json",
+		}, ","))
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		return registryClient.Do(req)
+	}
+	resp, err := do("")
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == 401 {
+		challenge := resp.Header.Get("Www-Authenticate")
+		resp.Body.Close()
+		token, err := fetchRegistryToken(ctx, challenge)
+		if err != nil {
+			return "", err
+		}
+		resp, err = do(token)
+		if err != nil {
+			return "", err
+		}
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("registry %d", resp.StatusCode)
+	}
+	if d := resp.Header.Get("Docker-Content-Digest"); d != "" {
+		return d, nil
+	}
+	sum := sha256.Sum256(raw)
+	return "sha256:" + hex.EncodeToString(sum[:]), nil
+}
+
+var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+var challengeRe = regexp.MustCompile(`(\w+)="([^"]*)"`)
+
+func fetchRegistryToken(ctx context.Context, challenge string) (string, error) {
+	params := map[string]string{}
+	for _, m := range challengeRe.FindAllStringSubmatch(challenge, -1) {
+		params[m[1]] = m[2]
+	}
+	realm := params["realm"]
+	if realm == "" {
+		return "", fmt.Errorf("registry 无鉴权 realm")
+	}
+	u, err := url.Parse(realm)
+	if err != nil {
+		return "", err
+	}
+	q := u.Query()
+	if params["service"] != "" {
+		q.Set("service", params["service"])
+	}
+	if params["scope"] != "" {
+		q.Set("scope", params["scope"])
+	}
+	u.RawQuery = q.Encode()
+	req, _ := http.NewRequestWithContext(ctx, "GET", u.String(), nil)
+	resp, err := registryClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var body struct {
+		Token       string `json:"token"`
+		AccessToken string `json:"access_token"`
+	}
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	if body.Token != "" {
+		return body.Token, nil
+	}
+	if body.AccessToken != "" {
+		return body.AccessToken, nil
+	}
+	return "", fmt.Errorf("registry token 获取失败 %d", resp.StatusCode)
+}
+
+func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var imgs []imageItem
+	if err := dockerJSON(ctx, "GET", "/images/json?all=0", nil, &imgs); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	type result struct {
+		Ref    string `json:"ref"`
+		Status string `json:"status"` // latest|update|unknown
+		Detail string `json:"detail,omitempty"`
+	}
+	seen := map[string]bool{}
+	var refs []struct {
+		ref     string
+		digests []string
+	}
+	for _, im := range imgs {
+		for _, t := range im.RepoTags {
+			if t == "<none>:<none>" || seen[t] {
+				continue
+			}
+			seen[t] = true
+			refs = append(refs, struct {
+				ref     string
+				digests []string
+			}{t, im.RepoDigests})
+		}
+	}
+	results := make([]result, len(refs))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 6)
+	for i, item := range refs {
+		wg.Add(1)
+		go func(i int, ref string, digests []string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if len(digests) == 0 {
+				results[i] = result{ref, "unknown", "本地镜像，无远程"}
+				return
+			}
+			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+			defer cancel()
+			remote, err := remoteDigest(cctx, ref)
+			if err != nil {
+				results[i] = result{ref, "unknown", "远程查不到（本地镜像或网络）: " + err.Error()}
+				return
+			}
+			for _, d := range digests {
+				if strings.HasSuffix(d, "@"+remote) {
+					results[i] = result{ref, "latest", ""}
+					return
+				}
+			}
+			if len(digests) == 0 {
+				results[i] = result{ref, "unknown", "本地无 digest 记录"}
+				return
+			}
+			results[i] = result{ref, "update", "远程 digest 已变化"}
+		}(i, item.ref, item.digests)
+	}
+	wg.Wait()
+	sort.Slice(results, func(i, j int) bool { return results[i].Ref < results[j].Ref })
+	writeJSON(w, 200, map[string]any{"results": results})
+}
+
+func apiPull(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Image string `json:"image"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	if body.Image == "" {
+		writeJSON(w, 400, map[string]any{"error": "缺镜像名"})
+		return
+	}
+	if err := pullImage(r.Context(), body.Image); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func apiSystemDF(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var df struct {
+		Images []struct {
+			ID         string   `json:"Id"`
+			RepoTags   []string `json:"RepoTags"`
+			Size       int64    `json:"Size"`
+			Containers int      `json:"Containers"`
+		} `json:"Images"`
+		BuildCache []struct {
+			Size   int64 `json:"Size"`
+			InUse  bool  `json:"InUse"`
+			Shared bool  `json:"Shared"`
+		} `json:"BuildCache"`
+	}
+	if err := dockerJSON(ctx, "GET", "/system/df", nil, &df); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	var danglingCount int
+	var danglingSize int64
+	type unusedImg struct {
+		ID   string   `json:"id"`
+		Tags []string `json:"tags"`
+		Size int64    `json:"size"`
+	}
+	unusedTagged := []unusedImg{}
+	var unusedTaggedSize int64
+	for _, im := range df.Images {
+		tags := []string{}
+		for _, t := range im.RepoTags {
+			if t != "" && t != "<none>:<none>" {
+				tags = append(tags, t)
+			}
+		}
+		if len(tags) == 0 {
+			danglingCount++
+			danglingSize += im.Size
+		} else if im.Containers <= 0 {
+			unusedTagged = append(unusedTagged, unusedImg{ID: im.ID, Tags: tags, Size: im.Size})
+			unusedTaggedSize += im.Size
+		}
+	}
+	sort.Slice(unusedTagged, func(i, j int) bool { return unusedTagged[i].Size > unusedTagged[j].Size })
+	var cacheSize, cacheReclaim int64
+	for _, c := range df.BuildCache {
+		cacheSize += c.Size
+		if !c.InUse && !c.Shared {
+			cacheReclaim += c.Size
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"dangling_images": danglingCount, "dangling_images_size": danglingSize,
+		"unused_tagged": unusedTagged, "unused_tagged_size": unusedTaggedSize,
+		"unused_images": danglingCount + len(unusedTagged), "unused_images_size": danglingSize + unusedTaggedSize,
+		"build_cache_size": cacheSize, "build_cache_reclaimable": cacheReclaim,
+	})
+}
+
+func apiPrune(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Images   bool     `json:"images"`
+		Cache    bool     `json:"cache"`
+		ImageIDs []string `json:"image_ids"`
+	}
+	if !readJSON(w, r, &body) {
+		return
+	}
+	ctx := r.Context()
+	out := map[string]any{"ok": true}
+	if body.Images {
+		// dangling only — never prune tagged images implicitly.
+		filters := url.QueryEscape(`{"dangling":{"true":true}}`)
+		code, raw, err := dockerDo(ctx, "POST", "/images/prune?filters="+filters, nil)
+		if err != nil || code >= 300 {
+			writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("镜像清理失败 %d %s", code, strings.TrimSpace(string(raw)))})
+			return
+		}
+		var res struct {
+			ImagesDeleted  []map[string]any `json:"ImagesDeleted"`
+			SpaceReclaimed uint64           `json:"SpaceReclaimed"`
+		}
+		_ = json.Unmarshal(raw, &res)
+		out["images_reclaimed"] = res.SpaceReclaimed
+		out["images_deleted"] = len(res.ImagesDeleted)
+	}
+	if len(body.ImageIDs) > 0 {
+		// Explicitly selected unused tagged images only; verify not in use.
+		var df struct {
+			Images []struct {
+				ID         string   `json:"Id"`
+				RepoTags   []string `json:"RepoTags"`
+				Size       int64    `json:"Size"`
+				Containers int      `json:"Containers"`
+			} `json:"Images"`
+		}
+		if err := dockerJSON(ctx, "GET", "/system/df", nil, &df); err != nil {
+			writeJSON(w, 502, map[string]any{"error": err.Error()})
+			return
+		}
+		byID := map[string]int{}
+		sizeByID := map[string]int64{}
+		for _, im := range df.Images {
+			byID[im.ID] = im.Containers
+			sizeByID[im.ID] = im.Size
+		}
+		deleted, failed := 0, []string{}
+		var reclaimed int64
+		for _, id := range body.ImageIDs {
+			if c, ok := byID[id]; !ok || c > 0 {
+				failed = append(failed, id+" 使用中或不存在")
+				continue
+			}
+			code, raw, err := dockerDo(ctx, "DELETE", "/images/"+url.PathEscape(id)+"?force=0&noprune=0", nil)
+			if err != nil || code >= 300 {
+				failed = append(failed, fmt.Sprintf("%s %d %s", id, code, strings.TrimSpace(string(raw))))
+				continue
+			}
+			deleted++
+			reclaimed += sizeByID[id]
+		}
+		out["tagged_deleted"] = deleted
+		out["tagged_reclaimed"] = reclaimed
+		out["tagged_failed"] = failed
+	}
+	if body.Cache {
+		code, raw, err := dockerDo(ctx, "POST", "/build/prune", nil)
+		if err != nil || code >= 300 {
+			writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("缓存清理失败 %d %s", code, strings.TrimSpace(string(raw)))})
+			return
+		}
+		var res struct {
+			SpaceReclaimed uint64 `json:"SpaceReclaimed"`
+		}
+		_ = json.Unmarshal(raw, &res)
+		out["cache_reclaimed"] = res.SpaceReclaimed
+	}
+	writeJSON(w, 200, out)
+}
+
+func main() {
+	if agentMode() {
+		runAgent()
+		return
+	}
+	loadAuth()
+	loadNodes()
+	loadSettings()
+	loadTG()
+	go autoUpdateLoop()
+	go alertLoop()
+	go expiryLoop()
+	go tgPollLoop()
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "service": "tesen"})
+	})
+	mux.HandleFunc("GET /api/auth/state", func(w http.ResponseWriter, r *http.Request) {
+		authMu.Lock()
+		needSetup := auth == nil
+		authMu.Unlock()
+		writeJSON(w, 200, map[string]any{"need_setup": needSetup, "authed": authed(r)})
+	})
+	mux.HandleFunc("POST /api/auth/setup", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Password string `json:"password"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		authMu.Lock()
+		defer authMu.Unlock()
+		if auth != nil {
+			writeJSON(w, 409, map[string]any{"error": "已设置过密码"})
+			return
+		}
+		if len(body.Password) < 8 {
+			writeJSON(w, 400, map[string]any{"error": "密码至少 8 位"})
+			return
+		}
+		a := &authState{Salt: randHex(16), Secret: randHex(32)}
+		a.Hash = hashPw(a.Salt, body.Password)
+		if err := saveAuth(a); err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		auth = a
+		sessionEpoch.Store(a.Epoch)
+		authSecret.Store(a.Secret)
+		setSession(w)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
+		ip := clientIP(r)
+		loginMu.Lock()
+		now := time.Now()
+		fails := loginFails[ip][:0]
+		for _, t := range loginFails[ip] {
+			if now.Sub(t) < 10*time.Minute {
+				fails = append(fails, t)
+			}
+		}
+		loginFails[ip] = fails
+		locked := len(fails) >= 10
+		loginMu.Unlock()
+		if locked {
+			writeJSON(w, 429, map[string]any{"error": "尝试过多，10 分钟后再试"})
+			return
+		}
+		var body struct {
+			Password string `json:"password"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		authMu.Lock()
+		ok := auth != nil && subtle.ConstantTimeCompare(
+			[]byte(hashPw(auth.Salt, body.Password)), []byte(auth.Hash)) == 1
+		authMu.Unlock()
+		if !ok {
+			loginMu.Lock()
+			loginFails[ip] = append(loginFails[ip], now)
+			loginMu.Unlock()
+			writeJSON(w, 401, map[string]any{"error": "密码不对"})
+			return
+		}
+		loginMu.Lock()
+		delete(loginFails, ip)
+		loginMu.Unlock()
+		setSession(w)
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
+		// Revoke server-side too: the old cookie must stop working
+		// even if copied (P1-4). Only a valid session can revoke,
+		// so strangers can't log the admin out.
+		if authed(r) {
+			if err := revokeSessions(); err != nil {
+				writeJSON(w, 500, map[string]any{"error": "会话撤销落盘失败: " + err.Error()})
+				return
+			}
+		}
+		http.SetCookie(w, &http.Cookie{Name: "td_session", Value: "", Path: "/", MaxAge: -1})
+		writeJSON(w, 200, map[string]any{"ok": true})
+	})
+	mux.HandleFunc("POST /api/auth/change-password", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			OldPassword string `json:"old_password"`
+			NewPassword string `json:"new_password"`
+		}
+		if !readJSON(w, r, &body) {
+			return
+		}
+		if len(body.NewPassword) < 8 {
+			writeJSON(w, 400, map[string]any{"error": "新密码至少 8 位"})
+			return
+		}
+		authMu.Lock()
+		if auth == nil || subtle.ConstantTimeCompare(
+			[]byte(hashPw(auth.Salt, body.OldPassword)), []byte(auth.Hash)) != 1 {
+			authMu.Unlock()
+			writeJSON(w, 401, map[string]any{"error": "旧密码不对"})
+			return
+		}
+		// Secret stays (TG/node token encryption derives from it);
+		// salt+hash rotate and every other session is revoked.
+		auth.Salt = randHex(16)
+		auth.Hash = hashPw(auth.Salt, body.NewPassword)
+		auth.Epoch++
+		sessionEpoch.Store(auth.Epoch)
+		err := saveAuth(auth)
+		authMu.Unlock()
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "落盘失败: " + err.Error()})
+			return
+		}
+		setSession(w) // fresh cookie for this browser only
+		writeJSON(w, 200, map[string]any{"ok": true})
+	}))
+
+	mux.HandleFunc("GET /api/containers", requireAuth(apiContainers))
+	mux.HandleFunc("POST /api/containers/{id}/{action}", requireAuth(apiContainerAction))
+	mux.HandleFunc("GET /api/containers/{id}/logs", requireAuth(apiContainerLogs))
+	mux.HandleFunc("POST /api/containers/{id}/logs/clear", requireAuth(apiContainerLogsClear))
+	mux.HandleFunc("POST /api/containers/{id}/recreate", requireAuth(apiContainerRecreate))
+	mux.HandleFunc("GET /api/images", requireAuth(apiImages))
+	mux.HandleFunc("POST /api/images/check-updates", requireAuth(apiCheckUpdates))
+	mux.HandleFunc("POST /api/images/pull", requireAuth(apiPull))
+	mux.HandleFunc("GET /api/system/df", requireAuth(apiSystemDF))
+	mux.HandleFunc("GET /api/system", requireAuth(apiSystem))
+	mux.HandleFunc("GET /api/settings", requireAuth(apiSettings))
+	mux.HandleFunc("POST /api/settings", requireAuth(apiSettings))
+	mux.HandleFunc("POST /api/settings/theme", requireAuth(apiSettingsTheme))
+	mux.HandleFunc("GET /api/compose", requireAuth(apiComposeList))
+	mux.HandleFunc("GET /api/compose/{name}", requireAuth(apiComposeFile))
+	mux.HandleFunc("POST /api/compose/{name}", requireAuth(apiComposeFile))
+	mux.HandleFunc("POST /api/compose/{name}/{action}", requireAuth(apiComposeAction))
+	mux.HandleFunc("GET /api/files", requireAuth(apiFiles))
+	mux.HandleFunc("POST /api/files/op", requireAuth(apiFileOp))
+	mux.HandleFunc("GET /api/volumes-networks", requireAuth(apiVolumesNetworks))
+	mux.HandleFunc("DELETE /api/containers/{id}", requireAuth(apiContainerDelete))
+	mux.HandleFunc("GET /api/containers/{id}/inspect", requireAuth(apiContainerInspect))
+	mux.HandleFunc("GET /api/backup", requireAuth(apiBackup))
+	mux.HandleFunc("POST /api/prune", requireAuth(apiPrune))
+	mux.HandleFunc("GET /api/tg", requireAuth(apiTG))
+	mux.HandleFunc("POST /api/tg/token", requireAuth(apiTGToken))
+	mux.HandleFunc("POST /api/tg/bind-code", requireAuth(apiTGBindCode))
+	mux.HandleFunc("POST /api/tg/unbind", requireAuth(apiTGUnbind))
+	mux.HandleFunc("POST /api/tg/test", requireAuth(apiTGTest))
+	mux.HandleFunc("GET /api/nodes", requireAuth(apiNodes))
+	mux.HandleFunc("POST /api/nodes", requireAuth(apiNodes))
+	mux.HandleFunc("DELETE /api/nodes/{id}", requireAuth(apiNodeDelete))
+	mux.HandleFunc("PUT /api/nodes/local", requireAuth(apiLocalNodeMeta))
+	mux.HandleFunc("POST /api/nodes/local/renew", requireAuth(apiLocalNodeRenew))
+	mux.HandleFunc("PUT /api/nodes/{id}", requireAuth(apiNodeMeta))
+	mux.HandleFunc("POST /api/nodes/{id}/renew", requireAuth(apiNodeRenew))
+	mux.HandleFunc("GET /api/nodes/{id}/containers", requireAuth(apiNodeContainers))
+	mux.HandleFunc("POST /api/nodes/{id}/containers/{cid}/{action}", requireAuth(apiNodeContainerAction))
+	mux.HandleFunc("POST /api/containers/batch", requireAuth(apiContainerBatch))
+	mux.HandleFunc("POST /api/containers/{id}/exec", requireAuth(apiContainerExec))
+	mux.HandleFunc("GET /api/ports", requireAuth(apiPorts))
+	mux.HandleFunc("GET /api/disk-rank", requireAuth(apiDiskRank))
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
+		_, _ = io.WriteString(w, indexHTML)
+	})
+
+	addr := env("ADDR", ":8420")
+	log.Printf("Tesen %s listening %s (sock %s)", version, addr, sockPath)
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 120 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
+	log.Fatal(srv.ListenAndServe())
+}
+
+func setSession(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: "td_session", Value: sessionToken(), Path: "/",
+		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		MaxAge: 30 * 24 * 3600,
+	})
+}

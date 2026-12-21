@@ -1,0 +1,22 @@
+services:
+  tesen:
+    build: .
+    image: tesen:0.7.7
+    container_name: tesen
+    restart: unless-stopped
+    ports:
+      - "8420:8420"
+    volumes:
+      # Docker socket = full Docker control; page is admin-password gated.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/data
+      # Compose projects + file manager root: point at your docker stacks dir
+      - /path/to/docker:/stack
+      # Host container log files, for one-click log truncation (path-validated).
+      # Docker's default data root is /var/lib/docker; adjust if yours differs.
+      - /var/lib/docker/containers:/docker-containers
+    environment:
+      - TZ=Asia/Shanghai
+      - SELF_NAME=tesen
+    cpus: 0.04
+    mem_limit: 128m
