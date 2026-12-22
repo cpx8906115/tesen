@@ -2086,6 +2086,12 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <button onclick="tgBindCode()">${icon('key',14)}生成绑定验证码</button>
    <button onclick="tgTest()">${icon('check',14)}发测试消息</button>
    <button onclick="tgUnbind()">解绑</button></div></div>
+   <div class="card"><b>${icon('refresh',16)} Tesen 自更新</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button>
+   <div class="meta info-body">检查 GHCR 最新版，一键拉取并按原参数重建自身容器（数据/挂载/端口不变），新容器健康验证失败自动回滚旧容器。自动更新开启后每 6 小时检查，有新版自动更新。</div>
+   <div class="meta" id="selfupdstate">当前版本加载中…</div>
+   <label class="switch"><input type="checkbox" id="selfauto" ${s.self_auto_update?'checked':''}><span class="sw"></span>自动自更新</label>
+   <div class="acts"><button onclick="checkSelfUpdate()">${icon('search',14)}检查更新</button>
+   <button class="amber" id="selfupdbtn" onclick="doSelfUpdate()" disabled>${icon('download',14)}立即更新</button></div></div>
    <div class="card alert-card"><div class="alert-head"><div class="alert-title"><b>${icon('activity',16)} 资源告警 + 健康巡检</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div>
    <label class="switch"><input type="checkbox" id="alerton" ${s.alert_enabled?'checked':''}><span class="sw"></span>启用</label></div>
    <div class="meta info-body">每分钟巡检：整机 CPU 持续超「守线-1」告警、超「守线+2」紧急告警（默认守线 26% 即 25%/28%，FNAS 封禁线口径；Jio 等主机把守线改大即可）；容器 CPU 按上限算（无上限按单核）、内存按容器 limit（无 limit 按宿主机），持续超阈值 3 分钟才告警，unhealthy/dead/restarting 立即告警，经 TG + webhook 通知（冷却 2 小时，紧急 30 分钟，阈值 0 = 该项不告警）</div>
@@ -2109,8 +2115,22 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <div class="acts" style="border:0">
    <button class="amber" onclick="saveSettings()">${icon('save',15)}保存设置</button>
    <button onclick="exportBackup()">${icon('download',15)}导出备份（设置+compose）</button></div>`;
-  loadTG(g);
+  loadTG(g);checkSelfUpdate(true);
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
+let selfUpd=null;
+async function checkSelfUpdate(silent){const el=$('#selfupdstate');if(!el)return;
+ if(!silent)el.textContent='检查中…';
+ try{selfUpd=await api('/api/self-update/check');
+  el.textContent=selfUpd.update_available?`当前 ${selfUpd.current}，有新版 ${selfUpd.latest}`:(selfUpd.current===selfUpd.latest?`当前 ${selfUpd.current}，已是最新版`:`当前 ${selfUpd.current}（GHCR 最新 ${selfUpd.latest}）`);
+  const b=$('#selfupdbtn');if(b)b.disabled=!selfUpd.update_available;
+ }catch(e){el.textContent='检查失败：'+e.message}}
+async function doSelfUpdate(){if(!selfUpd?.update_available)return;
+ if(!await confirmDlg('Tesen 自更新',`更新到 ${selfUpd.latest}？容器将重建，页面短暂断开，失败自动回滚。`,{confirmText:'更新'}))return;
+ const el=$('#selfupdstate');el.textContent='拉取镜像并启动更新…';
+ try{const r=await api('/api/self-update',{method:'POST',body:'{}'});
+  el.textContent=r.message||'更新已启动';toast('更新已启动，约 10 秒后自动刷新');
+  setTimeout(()=>location.reload(),12000);
+ }catch(e){el.textContent='更新失败：'+e.message;toast(e.message,'err')}}
 function toggleInfo(btn){const body=btn.closest('.card')?.querySelector('.info-body');if(!body)return;
  const open=body.classList.toggle('open');btn.setAttribute('aria-expanded',open?'true':'false')}
 function togglePwCard(){const c=$('#pwcard');if(!c)return;const open=c.classList.toggle('open');
@@ -2137,7 +2157,7 @@ async function saveSettings(){if(!settings)return;
   auto_update_names:[...document.querySelectorAll('.auname:checked')].map(x=>x.value),
   clean_after_update:$('#cleanafter').checked,
   update_notify:$('#notifyon').checked,notify_webhook:hook,
-  alert_enabled:$('#alerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,cpu_limit_guard_pct:guard,
+  alert_enabled:$('#alerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,cpu_limit_guard_pct:guard,self_auto_update:$('#selfauto').checked,
   custom_links:links};
  try{settings=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});toast('设置已保存')}
  catch(e){toast(e.message,'err')}}

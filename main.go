@@ -33,7 +33,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.39"
+const version = "0.7.40"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -1838,6 +1838,10 @@ func main() {
 		fmt.Println("tesen", version)
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "self-update-helper" {
+		runSelfUpdateHelper()
+		return
+	}
 	if len(os.Args) > 1 && os.Args[1] == "agent" {
 		_ = os.Setenv("AGENT_MODE", "1")
 	}
@@ -1850,6 +1854,7 @@ func main() {
 	loadSettings()
 	loadTG()
 	go autoUpdateLoop()
+	go selfAutoUpdateLoop()
 	go alertLoop()
 	go expiryLoop()
 	go monthlyTrafficLoop()
@@ -1991,6 +1996,8 @@ func main() {
 	mux.HandleFunc("POST /api/images/check-updates", requireAuth(apiCheckUpdates))
 	mux.HandleFunc("POST /api/images/pull", requireAuth(apiPull))
 	mux.HandleFunc("GET /api/update-progress", requireAuth(apiUpdateProgress))
+	mux.HandleFunc("GET /api/self-update/check", requireAuth(apiSelfUpdateCheck))
+	mux.HandleFunc("POST /api/self-update", requireAuth(apiSelfUpdate))
 	mux.HandleFunc("DELETE /api/images/{id}", requireAuth(apiImageDelete))
 	mux.HandleFunc("GET /api/system/df", requireAuth(apiSystemDF))
 	mux.HandleFunc("GET /api/system", requireAuth(apiSystem))

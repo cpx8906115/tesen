@@ -57,7 +57,9 @@ type appSettings struct {
 	AlertMemPct         float64 `json:"alert_mem_pct"`
 	// CPU 上限合计守线（%）：每台主机各自设置，默认 26（FNAS 封禁线口径）；
 	// Jio 等无此限制的主机可改大（如 100）。整机告警随之平移（守线-1 预警 / +2 紧急）。
-	CPULimitGuardPct float64 `json:"cpu_limit_guard_pct"`
+	CPULimitGuardPct    float64 `json:"cpu_limit_guard_pct"`
+	SelfAutoUpdate      bool    `json:"self_auto_update"` // Tesen 自身自动更新（GHCR）
+	SelfLastAttemptUnix int64   `json:"self_last_attempt_unix,omitempty"`
 }
 
 var (
@@ -190,6 +192,7 @@ func apiSettings(w http.ResponseWriter, r *http.Request) {
 		s.AutoAttemptDay = settings.AutoAttemptDay
 		s.AutoAttempts = settings.AutoAttempts
 		s.AutoLastAttemptUnix = settings.AutoLastAttemptUnix
+		s.SelfLastAttemptUnix = settings.SelfLastAttemptUnix
 		prev := settings
 		settings = s
 		if err := saveSettingsLocked(); err != nil {
