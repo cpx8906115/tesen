@@ -1,7 +1,6 @@
 services:
   tesen:
-    build: .
-    image: tesen:0.7.7
+    image: ghcr.io/cpx8906115/tesen:latest
     container_name: tesen
     restart: unless-stopped
     ports:

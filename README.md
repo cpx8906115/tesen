@@ -17,11 +17,16 @@ Tesen 是一个轻量、独立的 Docker 管理器：单个 Go 二进制 + 内�
 
 ## 快速开始
 
+镜像发布在 GHCR（`latest` 与版本标签，如 `0.7.38`，支持 linux/amd64、linux/arm64）：
+
 ```bash
+docker pull ghcr.io/cpx8906115/tesen:latest
 cp docker-compose.example.yml docker-compose.yml
 # 按你的主机改卷路径，然后：
-docker compose up -d --build
+docker compose up -d
 ```
+
+更新到最新版：`docker compose pull && docker compose up -d`。
 
 打开 `http://<主机>:8420/`，首次打开设置管理员密码。
 
