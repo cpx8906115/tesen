@@ -893,10 +893,14 @@ func tgCPUText() string {
 		m, _ := c.(map[string]any)
 		fmt.Fprintf(&b, "%s 上限 %.2f 核\n", m["name"], numOf(m["cpu_limit"]))
 	}
-	fmt.Fprintf(&b, "合计 %.2f 核 / %v 核 = %.2f%%（守线 26%%，整机 29%% 封禁线）",
-		numOf(snap["cpu_limit_total"]), snap["ncpu"], numOf(snap["cpu_limit_pct"]))
+	guard := numOf(snap["cpu_limit_guard_pct"])
+	if guard <= 0 {
+		guard = 26
+	}
+	fmt.Fprintf(&b, "合计 %.2f 核 / %v 核 = %.2f%%（守线 %.0f%%）",
+		numOf(snap["cpu_limit_total"]), snap["ncpu"], numOf(snap["cpu_limit_pct"]), guard)
 	if over, _ := snap["over_limit"].(bool); over {
-		b.WriteString("\n⚠️ 已超 26% 守线！")
+		fmt.Fprintf(&b, "\n⚠️ 已超 %.0f%% 守线！", guard)
 	}
 	return b.String()
 }

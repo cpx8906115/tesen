@@ -55,11 +55,14 @@ type appSettings struct {
 	AlertEnabled        bool    `json:"alert_enabled"`
 	AlertCPUPct         float64 `json:"alert_cpu_pct"`
 	AlertMemPct         float64 `json:"alert_mem_pct"`
+	// CPU 上限合计守线（%）：每台主机各自设置，默认 26（FNAS 封禁线口径）；
+	// Jio 等无此限制的主机可改大（如 100）。整机告警随之平移（守线-1 预警 / +2 紧急）。
+	CPULimitGuardPct float64 `json:"cpu_limit_guard_pct"`
 }
 
 var (
 	setMu    sync.Mutex
-	settings = appSettings{Theme: "auto", AutoUpdateTime: "03:30", AlertCPUPct: 85, AlertMemPct: 90}
+	settings = appSettings{Theme: "auto", AutoUpdateTime: "03:30", AlertCPUPct: 85, AlertMemPct: 90, CPULimitGuardPct: 26}
 )
 
 // settingsFile：设置文件路径
@@ -70,6 +73,9 @@ func loadSettings() {
 	raw, err := os.ReadFile(settingsFile())
 	if err == nil {
 		_ = json.Unmarshal(raw, &settings)
+	}
+	if settings.CPULimitGuardPct <= 0 {
+		settings.CPULimitGuardPct = 26 // 旧设置无此字段：默认守线
 	}
 }
 
@@ -92,6 +98,16 @@ func validHTTPURL(u string) bool {
 	return err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != ""
 }
 
+// cpuGuardPct：当前主机 CPU 上限守线 %（未设置/非法时默认 26）
+func cpuGuardPct() float64 {
+	setMu.Lock()
+	defer setMu.Unlock()
+	if settings.CPULimitGuardPct <= 0 {
+		return 26
+	}
+	return settings.CPULimitGuardPct
+}
+
 // validateSettings：校验设置字段合法性
 func validateSettings(s *appSettings) error {
 	if s.Theme == "" {
@@ -108,6 +124,12 @@ func validateSettings(s *appSettings) error {
 	}
 	if s.AlertCPUPct < 0 || s.AlertCPUPct > 600 {
 		return fmt.Errorf("CPU 告警阈值应在 0-600（0=该项不告警）")
+	}
+	if s.CPULimitGuardPct == 0 {
+		s.CPULimitGuardPct = 26
+	}
+	if s.CPULimitGuardPct < 1 || s.CPULimitGuardPct > 1000 {
+		return fmt.Errorf("CPU 上限守线应在 1-1000%%")
 	}
 	if s.AlertMemPct < 0 || s.AlertMemPct > 100 {
 		return fmt.Errorf("内存告警阈值应在 0-100（0=该项不告警）")
@@ -260,7 +282,7 @@ func hasAlertChannel() bool {
 
 // auto-update scheduler: once a day at configured time, check
 // named containers' images and recreate those with updates.
-// Default off; 用户 03:30 dockter->qB host script untouched.
+// Default off; 用户的 03:30 dockter->qB host script untouched.
 var (
 	autoMu      sync.Mutex
 	autoRunning bool

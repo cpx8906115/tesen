@@ -817,7 +817,7 @@ async function mainPage(){
  <span class="brand"><span class="bic">${brandMark(19)}</span><span>Te<b>sen</b></span></span>
  <span class="topbar-right">
  <button class="icon-btn" onclick="topSearch()" title="搜索" aria-label="搜索">${icon('search',19)}</button>
- <button class="cpu-pill" id="cpupill" onclick="setTab('containers')" title="CPU 上限合计（守线 26%）">${icon('cpu',16)}<span class="lb">CPU</span><span class="track"><i id="cpubar" style="width:0%"></i></span><span class="v" id="cpuline">…</span></button>
+ <button class="cpu-pill" id="cpupill" onclick="setTab('containers')" title="CPU 上限合计（守线见设置）">${icon('cpu',16)}<span class="lb">CPU</span><span class="track"><i id="cpubar" style="width:0%"></i></span><span class="v" id="cpuline">…</span></button>
  <button class="icon-btn" id="themebtn" onclick="toggleTheme()" title="深浅色" aria-label="深浅色"></button>
  <button class="icon-btn" onclick="logout()" title="退出" aria-label="退出">${icon('logout',19)}</button></span></div></header>
  <main id="main"></main>
@@ -845,10 +845,12 @@ function setTab(t,opts={}){if(!TABS.includes(t))t='nav';tab=t;stopLog();if(typeo
 window.addEventListener('hashchange',()=>{const t=(location.hash.match(/^#\/(\w+)/)||[])[1];
  if(t&&TABS.includes(t)&&t!==tab&&$('#main'))setTab(t,{fromHash:true})});
 function tabTap(t){if(t==='more'){toggleSide(true);return}setTab(t)}
-function cpuLine(d){const el=$('#cpuline');if(el)el.textContent=d.cpu_limit_pct.toFixed(1)+'%';
- const bar=$('#cpubar');if(bar)bar.style.width=clampPct(d.cpu_limit_pct/26*100)+'%';
+const cpuGuard=d=>{const g=parseFloat(d?.cpu_limit_guard_pct??settings?.cpu_limit_guard_pct);return g>0?g:26};
+const fmtGuard=g=>Number.isInteger(g)?String(g):g.toFixed(1);
+function cpuLine(d){const el=$('#cpuline');if(el)el.textContent=d.cpu_limit_pct.toFixed(1)+'%';const g=cpuGuard(d);
+ const bar=$('#cpubar');if(bar)bar.style.width=clampPct(d.cpu_limit_pct/g*100)+'%';
  const p=$('#cpupill');if(p){p.classList.toggle('over',!!d.over_limit);
- p.title=`CPU 上限合计 ${d.cpu_limit_total.toFixed(2)} 核 / ${d.ncpu} 核 = ${d.cpu_limit_pct.toFixed(1)}%（守线 26%）${d.over_limit?'（已超线）':''}`}}
+ p.title=`CPU 上限合计 ${d.cpu_limit_total.toFixed(2)} 核 / ${d.ncpu} 核 = ${d.cpu_limit_pct.toFixed(1)}%（守线 ${fmtGuard(g)}%）${d.over_limit?'（已超线）':''}`}}
 function topSearch(){setTab(tab==='containers'?'containers':'nav');
  const t0=Date.now();const tryFocus=()=>{const q=$('#navq')||$('#contq');
   if(q){q.focus();return}if(Date.now()-t0<2500)requestAnimationFrame(tryFocus)};tryFocus()}
@@ -884,7 +886,7 @@ async function loadNav(){const g=++gen;const m=$('#main');m.innerHTML=skel(3);
    <div class="rings">
    ${ringHTML(memPct,'内存占用',fmtB((s.mem_total||0)-(s.mem_available||0))+' / '+fmtB(s.mem_total),'#2dd4bf')}
    ${ringHTML(diskPct,'磁盘占用',fmtB((s.disk_total||0)-(s.disk_free||0))+' / '+fmtB(s.disk_total),'#f2a93b')}
-   ${ringHTML(cpuPct/26*100,'CPU 上限守线',cpuPct.toFixed(1)+'% / 26%',d.over_limit?'#fb7185':'#3b82f6')}
+   ${ringHTML(cpuPct/cpuGuard(d)*100,'CPU 上限守线',cpuPct.toFixed(1)+'% / '+fmtGuard(cpuGuard(d))+'%',d.over_limit?'#fb7185':'#3b82f6')}
    </div>
    <div class="hero-meta">
    <button type="button" class="hm" onclick="setTab('containers')" aria-label="查看容器负载"><div class="hk">负载 ›</div><div class="hv" title="${esc(s.loadavg||'-')}">${esc(s.loadavg||'-')}</div></button>
@@ -938,9 +940,9 @@ function sortedContainers(){let cs=[...containers];
   runtime:(a,b)=>new Date(a.started_at||'2999')-new Date(b.started_at||'2999')};
  return cs.sort(by[contSort]||by.name)}
 function renderContainers(){const m=$('#main');if(!m)return;const d=contData||{};
- m.innerHTML=pageHead('box','容器管理',`CPU 上限合计 ${(d.cpu_limit_total||0).toFixed(2)} 核 / ${d.ncpu||'-'} 核 = ${(d.cpu_limit_pct||0).toFixed(1)}%（守线 26%）`,
+ m.innerHTML=pageHead('box','容器管理',`CPU 上限合计 ${(d.cpu_limit_total||0).toFixed(2)} 核 / ${d.ncpu||'-'} 核 = ${(d.cpu_limit_pct||0).toFixed(1)}%（守线 ${fmtGuard(cpuGuard(d))}%）`,
   `<button onclick="checkUpdatesCont(this)">${icon('refresh',16)}检查更新</button>`)
- +(d.over_limit?`<div class="warnbox">${icon('alert',16)} CPU 上限合计 ${(d.cpu_limit_pct||0).toFixed(1)}% 已超过 26% 守线（整机 29% 为商家封禁线）</div>`:'')
+ +(d.over_limit?`<div class="warnbox">${icon('alert',16)} CPU 上限合计 ${(d.cpu_limit_pct||0).toFixed(1)}% 已超过 ${fmtGuard(cpuGuard(d))}% 守线（设置 → 资源告警可改）</div>`:'')
  +`<div class="statgrid">${contStats().map(([ic,lb,n,bg,fg])=>
   `<div class="stat ${lb==='有更新'&&n?'clickable':''}" ${lb==='有更新'&&n?'onclick="jumpToUpdate()" title="定位到有更新的容器"':''}><div class="sic" style="background:${bg};color:${fg}">${icon(ic,17)}</div><div class="n">${n}</div><div class="lb">${lb}</div></div>`).join('')}</div>`
  +`<div class="conttoolbar"><div class="searchrow"><input id="contq" placeholder="搜索容器名称 / 镜像" value="${esc(contQ)}"
@@ -2086,10 +2088,11 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <button onclick="tgUnbind()">解绑</button></div></div>
    <div class="card alert-card"><div class="alert-head"><div class="alert-title"><b>${icon('activity',16)} 资源告警 + 健康巡检</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div>
    <label class="switch"><input type="checkbox" id="alerton" ${s.alert_enabled?'checked':''}><span class="sw"></span>启用</label></div>
-   <div class="meta info-body">每分钟巡检：整机 CPU 持续超 25% 告警、超 28% 紧急告警（29% 为商家封禁线）；容器 CPU 按上限算（无上限按单核）、内存按容器 limit（无 limit 按宿主机），持续超阈值 3 分钟才告警，unhealthy/dead/restarting 立即告警，经 TG + webhook 通知（冷却 2 小时，紧急 30 分钟，阈值 0 = 该项不告警）</div>
+   <div class="meta info-body">每分钟巡检：整机 CPU 持续超「守线-1」告警、超「守线+2」紧急告警（默认守线 26% 即 25%/28%，FNAS 封禁线口径；Jio 等主机把守线改大即可）；容器 CPU 按上限算（无上限按单核）、内存按容器 limit（无 limit 按宿主机），持续超阈值 3 分钟才告警，unhealthy/dead/restarting 立即告警，经 TG + webhook 通知（冷却 2 小时，紧急 30 分钟，阈值 0 = 该项不告警）</div>
    <div class="alert-grid">
     <div class="alert-field"><label for="alertcpu">CPU 阈值</label><div class="alert-input"><input id="alertcpu" type="number" min="0" max="600" value="${s.alert_cpu_pct??85}"><span>%</span></div></div>
     <div class="alert-field"><label for="alertmem">内存阈值</label><div class="alert-input"><input id="alertmem" type="number" min="0" max="100" value="${s.alert_mem_pct??90}"><span>%</span></div></div>
+    <div class="alert-field"><label for="cpuguard">CPU 上限守线</label><div class="alert-input"><input id="cpuguard" type="number" min="1" max="1000" step="1" value="${s.cpu_limit_guard_pct??26}"><span>%</span></div></div>
    </div></div>
    <div class="card"><b>${icon('link',16)} 导航自定义链接</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button><div class="meta info-body">每行一个：名称|地址（只允许 http(s)://）</div>
    <textarea id="links" style="min-height:90px">${esc((s.custom_links||[]).map(l=>l.name+'|'+l.url).join('\n'))}</textarea></div>
@@ -2126,14 +2129,15 @@ async function saveSettings(){if(!settings)return;
  if(bad.length){toast('自定义链接不合法（需 名称|http(s)://地址）：'+bad.map(l=>l.name||l.url).join('、'),'err');return}
  const hook=$('#webhook').value.trim();
  if(hook&&!validHTTP(hook)){toast('webhook 只允许 http(s):// 地址','err');return}
- const cpu=parseFloat($('#alertcpu').value),mem=parseFloat($('#alertmem').value);
+ const cpu=parseFloat($('#alertcpu').value),mem=parseFloat($('#alertmem').value),guard=parseFloat($('#cpuguard').value);
  if(!(cpu>=0&&cpu<=600)||!(mem>=0&&mem<=100)){toast('告警阈值超出范围（CPU 0-600，内存 0-100）','err');return}
+ if(!(guard>=1&&guard<=1000)){toast('CPU 上限守线应在 1-1000%','err');return}
  const body={...settings,
   auto_update:$('#au').checked,auto_update_time:$('#aut').value,
   auto_update_names:[...document.querySelectorAll('.auname:checked')].map(x=>x.value),
   clean_after_update:$('#cleanafter').checked,
   update_notify:$('#notifyon').checked,notify_webhook:hook,
-  alert_enabled:$('#alerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,
+  alert_enabled:$('#alerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,cpu_limit_guard_pct:guard,
   custom_links:links};
  try{settings=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});toast('设置已保存')}
  catch(e){toast(e.message,'err')}}

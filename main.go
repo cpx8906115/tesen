@@ -33,7 +33,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.38"
+const version = "0.7.39"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -589,7 +589,8 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"containers": results, "ncpu": info.NCPU,
 		"cpu_limit_total": totalCores, "cpu_limit_pct": pct,
-		"over_limit": pct > 26,
+		"cpu_limit_guard_pct": cpuGuardPct(),
+		"over_limit":          pct > cpuGuardPct(),
 	})
 }
 

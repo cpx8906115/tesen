@@ -1964,7 +1964,7 @@ func alertOnceCooldown(key, text string, cooldown time.Duration) {
 }
 
 // 整机 CPU 采样（/proc/stat 为宿主机口径，容器内读到的也是整机）：
-// 商家封禁线为整机 29%，故 25% 预警、28% 紧急告警。
+// 守线默认 26%（商家封禁线整机 29%）：守线-1 预警、守线+2 紧急，随设置平移。
 var (
 	hostCPUMu       sync.Mutex
 	hostPrevTotal   uint64
@@ -2010,19 +2010,20 @@ func hostCPUPercent() (float64, bool) {
 	return 100 * (1 - float64(dIdle)/float64(dTotal)), true
 }
 
-// hostCPUAlert：整机 CPU 告警（持续 >25% 预警、>28% 紧急，封禁线 29%）
+// hostCPUAlert：整机 CPU 告警（持续 >守线-1 预警、>守线+2 紧急）
 func hostCPUAlert() {
 	pct, ok := hostCPUPercent()
 	if !ok {
 		return
 	}
-	if alertSustainedDur("hostcpu:crit", pct > 28, time.Minute) {
+	guard := cpuGuardPct()
+	if alertSustainedDur("hostcpu:crit", pct > guard+2, time.Minute) {
 		alertOnceCooldown("hostcpu:crit",
-			fmt.Sprintf("🚨 Tesen 紧急告警：整机 CPU %.1f%% 持续超 28%%，逼近商家 29%% 封禁线，请立即降载", pct),
+			fmt.Sprintf("🚨 Tesen 紧急告警：整机 CPU %.1f%% 持续超 %.0f%%（守线 %.0f%%），请立即降载", pct, guard+2, guard),
 			30*time.Minute)
-	} else if alertSustained("hostcpu:warn", pct > 25) {
+	} else if alertSustained("hostcpu:warn", pct > guard-1) {
 		alertOnce("hostcpu:warn",
-			fmt.Sprintf("⚠ Tesen 整机告警：整机 CPU %.1f%% 持续 3 分钟超 25%%（商家封禁线 29%%）", pct))
+			fmt.Sprintf("⚠ Tesen 整机告警：整机 CPU %.1f%% 持续 3 分钟超 %.0f%%（守线 %.0f%%）", pct, guard-1, guard))
 	}
 }
 
@@ -2039,7 +2040,7 @@ func alertLoop() {
 			alertMu.Unlock()
 			continue
 		}
-		hostCPUAlert() // 整机 CPU 封禁线告警（25% 预警 / 28% 紧急）
+		hostCPUAlert() // 整机 CPU 告警（守线-1 预警 / 守线+2 紧急）
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 		var list []containerListItem
 		if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &list); err != nil {
