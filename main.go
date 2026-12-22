@@ -33,7 +33,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.40"
+const version = "0.7.41"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -985,7 +985,14 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimPrefix(ci.Name, "/")
 	if name == selfName {
-		writeJSON(w, 400, map[string]any{"error": "不能重建自身容器，请用 compose 更新"})
+		// 自身更新走 helper 自更新流程（0.7.41），不再拦截
+		latest, err := startSelfUpdate(ctx, true)
+		if err != nil {
+			writeJSON(w, 502, map[string]any{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "self_update": true, "target": latest,
+			"message": "更新已启动，容器重建中，约 10 秒后刷新页面"})
 		return
 	}
 	cfg, _ := full["Config"].(map[string]any)

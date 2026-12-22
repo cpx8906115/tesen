@@ -1053,7 +1053,16 @@ function showProgress(title,key){
  return ()=>{clearInterval(timer);r.classList.remove('on');r.innerHTML=''};
 }
 async function recreate(id,name,self,isUpdate){
- if(self){await confirmDlg('不能重建自身','不能重建自身容器，请用 compose 更新。',{confirmText:'知道了',cancelText:'关闭'});return}
+ if(self){
+  let info=null;try{info=await api('/api/self-update/check')}catch(e){}
+  const target=info?.latest||'最新版';
+  if(!await confirmDlg('更新 Tesen 自身',`拉取 GHCR ${esc(target)} 并按原参数重建 <b>${esc(name)}</b>？期间页面短暂断开，失败自动回滚。`,{confirmText:'更新'}))return;
+  const closeP=showProgress('更新 '+name,name);
+  try{const r=await api('/api/self-update',{method:'POST',body:JSON.stringify({force:true})});
+   toast(r.message||'更新已启动，约 10 秒后自动刷新');
+   setTimeout(()=>location.reload(),12000);
+  }catch(e){closeP();toast(e.message,'err')}
+  return}
  if(!await confirmDlg(isUpdate?'更新容器':'拉取并重建',`${isUpdate?'拉取新镜像并按原参数重建':'拉取最新镜像并按原参数重建'} <b>${esc(name)}</b>？期间服务短暂中断，失败自动回滚。`,{confirmText:isUpdate?'更新':'重建'}))return;
  const g=gen;const closeP=showProgress((isUpdate?'更新 ':'重建 ')+name,name);
  try{const d=await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST'});closeP();
@@ -2136,7 +2145,7 @@ function toggleInfo(btn){const body=btn.closest('.card')?.querySelector('.info-b
 function togglePwCard(){const c=$('#pwcard');if(!c)return;const open=c.classList.toggle('open');
  const h=c.querySelector('.fold-head');if(h)h.setAttribute('aria-expanded',open?'true':'false');
  if(!open){['oldpw','newpw','newpw2'].forEach(id=>{const el=document.getElementById(id);if(el)el.value=''})}}
-function auSelfHint(el,self){if(self&&el.checked)toast('Tesen 自身不能自动重建，勾选后运行时会自动跳过','warn')}
+function auSelfHint(el,self){if(self&&el.checked)toast('Tesen 自身走设置里的自更新，自动更新列表运行时会自动跳过','warn')}
 async function setTheme(t){if(settings)settings.theme=t;
  localStorage.setItem('td-theme',t);applyTheme(t);
  document.querySelectorAll('[data-theme-btn]').forEach(b=>b.classList.toggle('primary',b.dataset.themeBtn===t));
