@@ -15,20 +15,71 @@ Tesen 是一个轻量、独立的 Docker 管理器：单个 Go 二进制 + 内�
 - **其他**：端口一览、磁盘占用排行、数据卷/网络列表、自动更新定时任务、备份导出（设置+compose 打包）
 - 管理员密码门控（首次打开设置），深/浅色主题，移动端紧凑卡片
 
-## 快速开始
+## Compose 部署（GHCR 镜像）
 
-镜像发布在 GHCR（`latest` 与版本标签，如 `0.7.38`，支持 linux/amd64、linux/arm64）：
+镜像发布在 GHCR：`ghcr.io/cpx8906115/tesen:latest`（另有版本标签，支持 linux/amd64、linux/arm64）。不需要克隆源码，在主机上建一个目录，放入下面的 `docker-compose.yml` 即可部署；仓库里的 `docker-compose.example.yml` 是同一份示例。
 
 ```bash
-docker pull ghcr.io/cpx8906115/tesen:latest
-cp docker-compose.example.yml docker-compose.yml
-# 按你的主机改卷路径，然后：
+mkdir -p tesen/data
+cd tesen
+# 把下面的内容保存为 docker-compose.yml
+```
+
+```yaml
+services:
+  tesen:
+    image: ghcr.io/cpx8906115/tesen:latest
+    container_name: tesen
+    restart: unless-stopped
+    ports:
+      - "8420:8420"
+    volumes:
+      # Docker socket = 宿主机完整 Docker 控制权；网页有管理员密码门控
+      - /var/run/docker.sock:/var/run/docker.sock
+      # 管理员凭据、设置、节点信息等数据，务必保留
+      - ./data:/data
+      # Compose 项目 + 文件管理根目录：改成你主机上放各 compose 项目的目录
+      - /path/to/docker:/stack
+      # 宿主机容器日志文件（一键清空日志用）；Docker 默认数据根为 /var/lib/docker，
+      # 若你的 data-root 不同，按实际路径改
+      - /var/lib/docker/containers:/docker-containers
+    environment:
+      - TZ=Asia/Shanghai
+      - SELF_NAME=tesen
+    cpus: 0.04
+    mem_limit: 128m
+```
+
+启动并查看状态：
+
+```bash
+docker compose up -d
+docker compose ps
+docker compose logs -f tesen
+```
+
+打开 `http://<主机>:8420/`，首次打开设置管理员密码。云服务器还要在安全组/防火墙放行入站 TCP 8420。
+
+卷路径说明：
+
+| 挂载 | 说明 |
+| --- | --- |
+| `/var/run/docker.sock` | 必填，Tesen 靠它管理宿主机 Docker |
+| `./data:/data` | 必填，密码、设置、Telegram 配置、节点信息都存在这里；升级/重建不要删 |
+| `/path/to/docker:/stack` | 改成你的 compose 项目目录；不挂则 Compose/文件管理页无内容 |
+| `/var/lib/docker/containers:/docker-containers` | 日志一键清空用；路径不对时该功能不可用，其余不受影响 |
+
+更新到最新版（保留 `./data`，密码与设置不变）：
+
+```bash
+cd tesen
+docker compose pull
 docker compose up -d
 ```
 
-更新到最新版：`docker compose pull && docker compose up -d`。
+也可以在网页「设置 → Tesen 自更新」里检查并一键更新，或开启自动自更新。想固定版本时把 `image` 的 `latest` 换成具体版本标签。
 
-打开 `http://<主机>:8420/`，首次打开设置管理员密码。
+停止/卸载：`docker compose down`（不会删 `./data`；确认不要数据后再手动删目录）。
 
 > ⚠️ Tesen 挂载 `/var/run/docker.sock`，等于拥有宿主机完整 Docker 控制权。网页有管理员密码门控，但仍建议只在可信网络暴露，或放在带 TLS 的反向代理之后。
 
