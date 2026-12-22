@@ -1,3 +1,6 @@
+// 本文件：Telegram Bot 指令控制（独立 bot、独立令牌，
+// 令牌 AES-GCM 加密存储不回显；只认绑定账号，绑定码在设置页生成）。
+// 未配置令牌时功能关闭、不报错。
 package main
 
 // Telegram Bot command control (independent bot, own token —
@@ -31,6 +34,7 @@ import (
 	"time"
 )
 
+// tgConfig：Telegram 配置（加密令牌/绑定账号）
 type tgConfig struct {
 	TokenEnc string `json:"token_enc,omitempty"`
 	BotName  string `json:"bot_name,omitempty"`
@@ -55,6 +59,7 @@ var (
 	tgPend   = map[string]tgPending{}
 )
 
+// tgPending：待确认的 TG 操作（二次确认按钮）
 type tgPending struct {
 	Action string
 	Name   string
@@ -63,8 +68,10 @@ type tgPending struct {
 	Expiry time.Time
 }
 
+// tgFile：TG 配置文件路径
 func tgFile() string { return filepath.Join(dataDir, "tg.json") }
 
+// tgKey：派生 TG 令牌加密密钥
 func tgKey() ([]byte, error) {
 	authMu.Lock()
 	defer authMu.Unlock()
@@ -77,6 +84,7 @@ func tgKey() ([]byte, error) {
 	return k[:], nil
 }
 
+// tgEncrypt：AES-GCM 加密 TG 令牌
 func tgEncrypt(plain string) (string, error) {
 	key, err := tgKey()
 	if err != nil {
@@ -97,6 +105,7 @@ func tgEncrypt(plain string) (string, error) {
 	return base64.StdEncoding.EncodeToString(gcm.Seal(nonce, nonce, []byte(plain), nil)), nil
 }
 
+// tgDecrypt：解密 TG 令牌
 func tgDecrypt(enc string) (string, error) {
 	key, err := tgKey()
 	if err != nil {
@@ -121,6 +130,7 @@ func tgDecrypt(enc string) (string, error) {
 	return string(plain), err
 }
 
+// saveTGLocked：保存 TG 配置（调用方持锁）
 func saveTGLocked() error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -129,6 +139,7 @@ func saveTGLocked() error {
 	return os.WriteFile(tgFile(), raw, 0o600)
 }
 
+// loadTG：加载 TG 配置
 func loadTG() {
 	raw, err := os.ReadFile(tgFile())
 	if err != nil {
@@ -146,8 +157,10 @@ func loadTG() {
 }
 
 // ---------- Telegram API (token never logged) ----------
+// tgClient：Telegram API HTTP 客户端
 var tgClient = &http.Client{Timeout: 40 * time.Second}
 
+// tgCall：调用 Telegram API（令牌不进日志）
 func tgCall(ctx context.Context, method string, payload any, out any) error {
 	tgMu.Lock()
 	tok := tgToken
@@ -158,6 +171,7 @@ func tgCall(ctx context.Context, method string, payload any, out any) error {
 	return tgCallWith(ctx, tok, method, payload, out)
 }
 
+// tgCallWith：用指定令牌调用 Telegram API（保存前验证）
 func tgCallWith(ctx context.Context, tok, method string, payload any, out any) error {
 	raw, _ := json.Marshal(payload)
 	req, err := http.NewRequestWithContext(ctx, "POST",
@@ -186,6 +200,7 @@ func tgCallWith(ctx context.Context, tok, method string, payload any, out any) e
 	return nil
 }
 
+// tgSend：发送 TG 消息（可带按钮）
 func tgSend(chatID int64, text string, keyboard any) {
 	if runes := []rune(text); len(runes) > 3900 {
 		text = string(runes[len(runes)-3900:])
@@ -202,6 +217,7 @@ func tgSend(chatID int64, text string, keyboard any) {
 }
 
 // notifyTG is hooked into notify(): update notices also go to TG.
+// notifyTG：把通知同步发到 TG
 func notifyTG(text string) {
 	tgMu.Lock()
 	chatID, tok := tgCfg.ChatID, tgToken
@@ -213,6 +229,7 @@ func notifyTG(text string) {
 }
 
 // Dockter-parity command menu (registered via setMyCommands).
+// tgCommands：TG 指令菜单（与 Dockter 对齐）
 var tgCommands = []map[string]string{
 	{"command": "dockter", "description": "Docker 管理"},
 	{"command": "lets_update", "description": "Let's Update"},
@@ -225,6 +242,7 @@ var tgCommands = []map[string]string{
 	{"command": "restart", "description": "重启 Tesen"},
 }
 
+// tgRegisterCommands：向 Telegram 注册指令菜单
 func tgRegisterCommands() {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -233,9 +251,11 @@ func tgRegisterCommands() {
 	}
 }
 
+// tgHelpText：TG 帮助文案
 const tgHelpText = "指令：\n/dockter Docker 管理\n/lets_update Let's Update\n/check_update_all 检查所有容器更新\n/docker Docker 助手\n/search <容器> <过滤词> 搜索容器日志\n/get_userid 获取当前用户 ID\n/get_version 获取当前版本\n/logs [容器] 最新 50 行日志\n/restart [容器] 重启（无参数=重启 Tesen 自身）\n/status 容器状态\n/cpu CPU 上限合计\n/update 检查镜像更新\n/start <容器>\n/stop <容器>"
 
 // ---------- poller ----------
+// tgPollLoop：TG 消息轮询循环
 func tgPollLoop() {
 	registeredGen := -1
 	for {
@@ -280,6 +300,7 @@ func tgPollLoop() {
 	}
 }
 
+// tgUpdate：Telegram 更新事件结构
 type tgUpdate struct {
 	UpdateID int64 `json:"update_id"`
 	Message  *struct {
@@ -306,6 +327,7 @@ type tgUpdate struct {
 	} `json:"callback_query"`
 }
 
+// tgBoundChat：已绑定的 TG 会话 ID
 func tgBoundChat() int64 {
 	tgMu.Lock()
 	defer tgMu.Unlock()
@@ -315,6 +337,7 @@ func tgBoundChat() int64 {
 // tgAuthorized: bound chat AND bound user (group-safe, P3).
 // Legacy private-chat bindings without user_id adopt the sender;
 // legacy group bindings must rebind.
+// tgAuthorized：判断 TG 发送者是否为绑定账号本人（群里也只认本人）
 func tgAuthorized(chatID, userID int64) bool {
 	tgMu.Lock()
 	defer tgMu.Unlock()
@@ -332,6 +355,7 @@ func tgAuthorized(chatID, userID int64) bool {
 	return true
 }
 
+// tgHandle：处理 TG 指令消息
 func tgHandle(u tgUpdate) {
 	if u.Callback != nil {
 		tgHandleCallback(u)
@@ -498,11 +522,13 @@ func tgHandle(u tgUpdate) {
 	}
 }
 
+// tgUserIDText：生成 /get_userid 回复
 func tgUserIDText(u tgUpdate) string {
 	return fmt.Sprintf("用户 ID：%d\nChat ID：%d\n用户名：@%s",
 		u.Message.From.ID, u.Message.Chat.ID, u.Message.From.Username)
 }
 
+// tgVersionText：生成 /get_version 回复
 func tgVersionText() string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -515,6 +541,7 @@ func tgVersionText() string {
 	return fmt.Sprintf("Tesen %s\nDocker %s", version, v.Version)
 }
 
+// tgPanelKeyboard：生成 TG 管理面板按钮
 func tgPanelKeyboard() map[string]any {
 	return map[string]any{"inline_keyboard": [][]map[string]string{
 		{{"text": "📦 容器状态", "callback_data": "panel:status"},
@@ -528,6 +555,7 @@ func tgPanelKeyboard() map[string]any {
 
 // tgCheckUpdates: container-level update check with
 // Dockter-style 更新全部 / 更新 <容器> inline buttons.
+// tgCheckUpdates：TG 检查更新并给出更新按钮
 func tgCheckUpdates(chatID int64) {
 	rec := &fakeRW{header: http.Header{}}
 	req, _ := http.NewRequest("POST", "/api/images/check-updates", nil)
@@ -541,16 +569,23 @@ func tgCheckUpdates(chatID int64) {
 		Results []struct {
 			Ref    string `json:"ref"`
 			Status string `json:"status"`
+			Detail string `json:"detail"`
 		} `json:"results"`
 	}
 	_ = json.Unmarshal(rec.body.Bytes(), &out)
 	updatable := map[string]bool{}
-	unknown := 0
+	var skipped, unknown []string
+	latest := 0
 	for _, r := range out.Results {
-		if r.Status == "update" {
+		switch r.Status {
+		case "update":
 			updatable[r.Ref] = true
-		} else if r.Status == "unknown" {
-			unknown++
+		case "latest":
+			latest++
+		case "skipped":
+			skipped = append(skipped, r.Ref)
+		case "unknown":
+			unknown = append(unknown, r.Ref+"（"+r.Detail+"）")
 		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -569,11 +604,14 @@ func tgCheckUpdates(chatID int64) {
 	}
 	sort.Strings(names)
 	if len(names) == 0 {
-		if unknown > 0 {
-			tgSend(chatID, fmt.Sprintf("未发现可确认的更新（%d 个镜像无法确认，本地镜像或远程查不到）", unknown), nil)
-		} else {
-			tgSend(chatID, "✅ 所有容器已是最新版本", nil)
+		msg := fmt.Sprintf("✅ 无可用更新：%d 个远程镜像已是最新", latest)
+		if len(skipped) > 0 {
+			msg += fmt.Sprintf("；跳过 %d 个本地构建镜像（无远程仓库）：%s", len(skipped), strings.Join(skipped, "、"))
 		}
+		if len(unknown) > 0 {
+			msg += fmt.Sprintf("；%d 个远程查询失败：%s", len(unknown), strings.Join(unknown, "、"))
+		}
+		tgSend(chatID, msg, nil)
 		return
 	}
 	rows := [][]map[string]string{}
@@ -593,6 +631,7 @@ func tgCheckUpdates(chatID int64) {
 }
 
 // tgRunUpdates pulls + recreates each target, reporting per container.
+// tgRunUpdates：TG 执行更新（逐个拉取重建并汇报）
 func tgRunUpdates(chatID int64, names []string) {
 	tgSend(chatID, fmt.Sprintf("🔄 正在更新 %d 个容器，请稍候…", len(names)), nil)
 	var done, failed []string
@@ -626,6 +665,7 @@ func tgRunUpdates(chatID int64, names []string) {
 		len(done), strings.Join(done, "、"), len(failed), strings.Join(failed, "、")), nil)
 }
 
+// tgSearchLogsText：TG 搜索容器日志
 func tgSearchLogsText(q, term string) string {
 	id, name, err := resolveContainer(q)
 	if err != nil {
@@ -657,6 +697,7 @@ func tgSearchLogsText(q, term string) string {
 		name, term, len(hits), len(hits), strings.Join(hits, "\n"))
 }
 
+// actionLabel：容器操作中文标签
 func actionLabel(a string) string {
 	switch a {
 	case "start":
@@ -669,6 +710,7 @@ func actionLabel(a string) string {
 	return a
 }
 
+// tgHandleCallback：处理 TG 按钮回调（二次确认）
 func tgHandleCallback(u tgUpdate) {
 	cb := u.Callback
 	chatID := cb.Message.Chat.ID
@@ -781,6 +823,7 @@ func tgHandleCallback(u tgUpdate) {
 }
 
 // resolveContainer matches exact (case-insensitive) or unique prefix.
+// resolveContainer：按名称或唯一前缀找容器
 func resolveContainer(q string) (id, name string, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -807,6 +850,7 @@ func resolveContainer(q string) (id, name string, err error) {
 	return "", "", fmt.Errorf("找不到容器 %s。现有：%s", q, strings.Join(names, "、"))
 }
 
+// containersSnapshot：容器状态快照（TG 状态/面板用）
 func containersSnapshot() map[string]any {
 	rec := &fakeRW{header: http.Header{}}
 	req, _ := http.NewRequest("GET", "/api/containers", nil)
@@ -816,6 +860,7 @@ func containersSnapshot() map[string]any {
 	return out
 }
 
+// tgStatusText：生成 TG 容器状态文案
 func tgStatusText() string {
 	snap := containersSnapshot()
 	if e, ok := snap["error"].(string); ok && e != "" {
@@ -836,6 +881,7 @@ func tgStatusText() string {
 	return b.String()
 }
 
+// tgCPUText：生成 TG CPU 上限合计文案
 func tgCPUText() string {
 	snap := containersSnapshot()
 	if e, ok := snap["error"].(string); ok && e != "" {
@@ -847,19 +893,21 @@ func tgCPUText() string {
 		m, _ := c.(map[string]any)
 		fmt.Fprintf(&b, "%s 上限 %.2f 核\n", m["name"], numOf(m["cpu_limit"]))
 	}
-	fmt.Fprintf(&b, "合计 %.2f 核 / %v 核 = %.2f%%（上限 29%%）",
+	fmt.Fprintf(&b, "合计 %.2f 核 / %v 核 = %.2f%%（守线 26%%，整机 29%% 封禁线）",
 		numOf(snap["cpu_limit_total"]), snap["ncpu"], numOf(snap["cpu_limit_pct"]))
 	if over, _ := snap["over_limit"].(bool); over {
-		b.WriteString("\n⚠️ 已超 29%！")
+		b.WriteString("\n⚠️ 已超 26% 守线！")
 	}
 	return b.String()
 }
 
+// numOf：从通用值里取数字
 func numOf(v any) float64 {
 	f, _ := v.(float64)
 	return f
 }
 
+// fmtBytes：字节数格式化显示
 func fmtBytes(n uint64) string {
 	switch {
 	case n >= 1<<30:
@@ -872,6 +920,7 @@ func fmtBytes(n uint64) string {
 	return fmt.Sprintf("%dB", n)
 }
 
+// tgLogsText：生成 TG 日志文案（最新若干行）
 func tgLogsText(q, tail string) string {
 	id, name, err := resolveContainer(q)
 	if err != nil {
@@ -893,6 +942,7 @@ func tgLogsText(q, tail string) string {
 	return name + " 最近 " + tail + " 行：\n" + logs
 }
 
+// tgUpdateText：生成 TG 更新检查文案
 func tgUpdateText() string {
 	rec := &fakeRW{header: http.Header{}}
 	req, _ := http.NewRequest("POST", "/api/images/check-updates", nil)
@@ -904,29 +954,40 @@ func tgUpdateText() string {
 		Results []struct {
 			Ref    string `json:"ref"`
 			Status string `json:"status"`
+			Detail string `json:"detail"`
 		} `json:"results"`
 	}
 	_ = json.Unmarshal(rec.body.Bytes(), &out)
-	var updates []string
-	latest, unknown := 0, 0
+	var updates, skipped, unknown []string
+	latest := 0
 	for _, r := range out.Results {
 		switch r.Status {
 		case "update":
 			updates = append(updates, r.Ref)
 		case "latest":
 			latest++
+		case "skipped":
+			skipped = append(skipped, r.Ref)
 		case "unknown":
-			unknown++
+			unknown = append(unknown, r.Ref+"（"+r.Detail+"）")
 		}
 	}
 	if len(updates) == 0 {
-		return fmt.Sprintf("镜像检查完成：%d 个已是最新，%d 个无法确认，无可确认更新。", latest, unknown)
+		msg := fmt.Sprintf("✅ 无可用更新：%d 个远程镜像已是最新", latest)
+		if len(skipped) > 0 {
+			msg += fmt.Sprintf("；跳过 %d 个本地构建镜像（无远程仓库）：%s", len(skipped), strings.Join(skipped, "、"))
+		}
+		if len(unknown) > 0 {
+			msg += fmt.Sprintf("；%d 个远程查询失败：%s", len(unknown), strings.Join(unknown, "、"))
+		}
+		return msg
 	}
 	return fmt.Sprintf("有更新 %d 个：\n%s\n（%d 个已最新）到 8420 镜像页拉取重建。",
 		len(updates), strings.Join(updates, "\n"), latest)
 }
 
 // ---------- settings API ----------
+// apiTG：接口：TG 设置状态
 func apiTG(w http.ResponseWriter, r *http.Request) {
 	tgMu.Lock()
 	defer tgMu.Unlock()
@@ -940,6 +1001,7 @@ func apiTG(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// apiTGToken：接口：保存/清除 TG 令牌（加密存储不回显）
 func apiTGToken(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Token        string `json:"token"`
@@ -1004,6 +1066,7 @@ func apiTGToken(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "bot_name": me.Username, "bound": bound})
 }
 
+// apiTGBindCode：接口：生成 TG 绑定验证码
 func apiTGBindCode(w http.ResponseWriter, r *http.Request) {
 	tgMu.Lock()
 	defer tgMu.Unlock()
@@ -1028,6 +1091,7 @@ func apiTGBindCode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"code": code, "bot_name": tgCfg.BotName, "expires_min": 10})
 }
 
+// apiTGUnbind：接口：解绑 TG 账号
 func apiTGUnbind(w http.ResponseWriter, r *http.Request) {
 	tgMu.Lock()
 	tgCfg.ChatID, tgCfg.UserID, tgCfg.Username = 0, 0, ""
@@ -1040,6 +1104,7 @@ func apiTGUnbind(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// apiTGTest：接口：发送 TG 测试消息
 func apiTGTest(w http.ResponseWriter, r *http.Request) {
 	if tgBoundChat() == 0 {
 		writeJSON(w, 400, map[string]any{"error": "未绑定"})

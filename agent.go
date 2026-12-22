@@ -1,3 +1,6 @@
+// 本文件：Agent 远程节点（同二进制 AGENT_MODE 模式）、节点到期/续费/费用、
+// 出入站流量统计、批量操作、容器终端、端口一览、磁盘排行、
+// 资源告警与健康巡检。
 package main
 
 // Agent nodes + practical extras (0.6.0):
@@ -29,8 +32,10 @@ import (
 
 // ---------- agent mode (remote host) ----------
 
+// agentMode：是否为 Agent 远程节点模式
 func agentMode() bool { return os.Getenv("AGENT_MODE") == "1" }
 
+// requireAgentToken：Agent 接口令牌鉴权（常量时间比较）
 func requireAgentToken(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		want := os.Getenv("AGENT_TOKEN")
@@ -45,6 +50,7 @@ func requireAgentToken(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// runAgent：Agent 模式入口：只开放令牌鉴权的节点接口
 func runAgent() {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -98,6 +104,7 @@ func runAgent() {
 // nodeMeta: billing info shared by local + remote nodes (0.7.4).
 // All fields optional; old nodes.json entries without them load
 // as unset (notify defaults on).
+// nodeMeta：节点计费信息：到期时间/续费周期/费用/提醒开关
 type nodeMeta struct {
 	ExpireAt         string  `json:"expire_at,omitempty"` // YYYY-MM-DD
 	RenewCycle       string  `json:"renew_cycle,omitempty"`
@@ -107,6 +114,7 @@ type nodeMeta struct {
 	LastExpireNotify string  `json:"last_expire_notify,omitempty"`
 }
 
+// node：远程 Agent 节点（地址+加密令牌+计费信息）
 type node struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
@@ -115,17 +123,20 @@ type node struct {
 	nodeMeta
 }
 
+// renewCycles：续费周期到月数的映射
 var renewCycles = map[string]int{ // cycle -> months
 	"monthly": 1, "quarterly": 3, "semiannual": 6,
 	"yearly": 12, "biennial": 24, "triennial": 36,
 }
 
+// cycleLabels：续费周期中文标签
 var cycleLabels = map[string]string{
 	"monthly": "月付", "quarterly": "季付", "semiannual": "半年付",
 	"yearly": "年付", "biennial": "两年付", "triennial": "三年付",
 	"once": "一次性",
 }
 
+// validateNodeMeta：校验节点计费字段（日期/周期/费用）
 func validateNodeMeta(m *nodeMeta) error {
 	m.ExpireAt = strings.TrimSpace(m.ExpireAt)
 	if m.ExpireAt != "" {
@@ -154,9 +165,11 @@ func validateNodeMeta(m *nodeMeta) error {
 	return nil
 }
 
+// notifyOn：节点到期提醒是否开启（默认开）
 func (m nodeMeta) notifyOn() bool { return m.NotifyExpire == nil || *m.NotifyExpire }
 
 // daysLeft: whole days from today (local) to expire date; nil if unset.
+// daysLeft：距到期还剩多少天
 func (m nodeMeta) daysLeft() *int {
 	if m.ExpireAt == "" {
 		return nil
@@ -171,6 +184,7 @@ func (m nodeMeta) daysLeft() *int {
 	return &d
 }
 
+// out：把节点计费信息转成前端输出（含剩余天数）
 func (m nodeMeta) out() map[string]any {
 	o := map[string]any{
 		"expire_at": m.ExpireAt, "renew_cycle": m.RenewCycle,
@@ -188,6 +202,7 @@ func (m nodeMeta) out() map[string]any {
 }
 
 // addCycle advances a date by one renew cycle.
+// addCycle：到期日顺延一个续费周期
 func addCycle(expireAt, cycle string) (string, error) {
 	months, ok := renewCycles[cycle]
 	if !ok {
@@ -211,8 +226,10 @@ var (
 	localMeta   nodeMeta
 )
 
+// localMetaFile：本机节点计费信息文件路径
 func localMetaFile() string { return filepath.Join(dataDir, "local-node.json") }
 
+// loadLocalMeta：加载本机节点计费信息
 func loadLocalMeta() {
 	raw, err := os.ReadFile(localMetaFile())
 	if err != nil {
@@ -223,12 +240,14 @@ func loadLocalMeta() {
 	_ = json.Unmarshal(raw, &localMeta)
 }
 
+// localMetaSnapshot：读取本机节点计费信息快照
 func localMetaSnapshot() nodeMeta {
 	localMetaMu.Lock()
 	defer localMetaMu.Unlock()
 	return localMeta
 }
 
+// saveLocalMetaLocked：保存本机节点计费信息（调用方持锁）
 func saveLocalMetaLocked() error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -242,6 +261,7 @@ func saveLocalMetaLocked() error {
 // from /proc/net/dev (container netns view in bridge mode, same
 //口径 local + agent). lo/docker/veth/bridge ifaces excluded so
 // host-network agents don't double count container traffic.
+// netTraffic：统计网卡累计入/出站流量（排除 lo/docker/veth 防重复）
 func netTraffic() (rx, tx uint64, ok bool) {
 	raw, err := os.ReadFile("/proc/net/dev")
 	if err != nil {
@@ -269,6 +289,7 @@ func netTraffic() (rx, tx uint64, ok bool) {
 	return rx, tx, ok
 }
 
+// trafficSample：流量采样点（算速率用）
 type trafficSample struct {
 	rx, tx uint64
 	at     time.Time
@@ -281,6 +302,7 @@ var (
 
 // trafficOut records a sample and returns cumulative + rate (B/s).
 // Rate is nil on first sample / counter reset / stale gap.
+// trafficOut：记录流量采样并返回累计量与速率
 func trafficOut(key string, rx, tx uint64) map[string]any {
 	now := time.Now()
 	trafficMu.Lock()
@@ -298,6 +320,7 @@ func trafficOut(key string, rx, tx uint64) map[string]any {
 	return o
 }
 
+// localTrafficOut：本机节点流量输出
 func localTrafficOut() map[string]any {
 	if rx, tx, ok := netTraffic(); ok {
 		return trafficOut("local", rx, tx)
@@ -310,8 +333,10 @@ var (
 	nodes   []node
 )
 
+// nodesFile：远程节点数据文件路径
 func nodesFile() string { return filepath.Join(dataDir, "nodes.json") }
 
+// loadNodes：加载远程节点列表
 func loadNodes() {
 	loadLocalMeta()
 	raw, err := os.ReadFile(nodesFile())
@@ -323,6 +348,7 @@ func loadNodes() {
 	_ = json.Unmarshal(raw, &nodes)
 }
 
+// saveNodesLocked：保存远程节点列表（调用方持锁）
 func saveNodesLocked() error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -331,6 +357,7 @@ func saveNodesLocked() error {
 	return os.WriteFile(nodesFile(), raw, 0o600)
 }
 
+// findNode：按 ID 查远程节点
 func findNode(id string) (node, bool) {
 	nodesMu.Lock()
 	defer nodesMu.Unlock()
@@ -342,8 +369,10 @@ func findNode(id string) (node, bool) {
 	return node{}, false
 }
 
+// nodeClient：调用远程 Agent 的 HTTP 客户端
 var nodeClient = &http.Client{Timeout: 12 * time.Second}
 
+// nodeCall：调用远程 Agent 接口（带令牌）
 func nodeCall(ctx context.Context, n node, method, path string) (int, []byte, error) {
 	tok, err := tgDecrypt(n.TokenEnc)
 	if err != nil {
@@ -363,6 +392,7 @@ func nodeCall(ctx context.Context, n node, method, path string) (int, []byte, er
 	return resp.StatusCode, raw, err
 }
 
+// apiNodes：接口：节点列表/添加远程节点（先验证可达与令牌）
 func apiNodes(w http.ResponseWriter, r *http.Request) {
 	if r.Method == "POST" {
 		var body struct {
@@ -473,6 +503,7 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 
 // ---------- node meta edit / renew / expiry reminder ----------
 
+// readNodeMeta：从请求读取并校验节点计费信息
 func readNodeMeta(w http.ResponseWriter, r *http.Request) (nodeMeta, bool) {
 	var m nodeMeta
 	if !readJSON(w, r, &m) {
@@ -486,6 +517,7 @@ func readNodeMeta(w http.ResponseWriter, r *http.Request) (nodeMeta, bool) {
 	return m, true
 }
 
+// apiNodeMeta：接口：编辑远程节点到期/费用
 func apiNodeMeta(w http.ResponseWriter, r *http.Request) {
 	m, ok := readNodeMeta(w, r)
 	if !ok {
@@ -510,6 +542,7 @@ func apiNodeMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, map[string]any{"error": "节点不存在"})
 }
 
+// apiLocalNodeMeta：接口：编辑本机节点到期/费用
 func apiLocalNodeMeta(w http.ResponseWriter, r *http.Request) {
 	m, ok := readNodeMeta(w, r)
 	if !ok {
@@ -527,6 +560,7 @@ func apiLocalNodeMeta(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "meta": m.out()})
 }
 
+// apiNodeRenew：接口：远程节点续费一周期
 func apiNodeRenew(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	nodesMu.Lock()
@@ -553,6 +587,7 @@ func apiNodeRenew(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, map[string]any{"error": "节点不存在"})
 }
 
+// apiLocalNodeRenew：接口：本机节点续费一周期
 func apiLocalNodeRenew(w http.ResponseWriter, r *http.Request) {
 	localMetaMu.Lock()
 	defer localMetaMu.Unlock()
@@ -575,6 +610,7 @@ func apiLocalNodeRenew(w http.ResponseWriter, r *http.Request) {
 // expiryLoop reminds via TG/webhook at 7/3/1/0 days left and once
 // overdue; per-node switch defaults on, dedup persisted so a
 // restart doesn't re-send the same bucket.
+// expiryLoop：到期提醒后台循环（剩 7/3/1/0 天及逾期各提醒一次）
 func expiryLoop() {
 	time.Sleep(45 * time.Second)
 	for {
@@ -583,6 +619,7 @@ func expiryLoop() {
 	}
 }
 
+// expiryBucket：到期提醒分桶（去重用）
 func expiryBucket(days int) (string, bool) {
 	switch {
 	case days < 0:
@@ -599,6 +636,7 @@ func expiryBucket(days int) (string, bool) {
 	return "", false
 }
 
+// expiryText：生成到期提醒文案
 func expiryText(name string, m nodeMeta, days int) string {
 	cost := ""
 	if m.Cost > 0 {
@@ -613,6 +651,7 @@ func expiryText(name string, m nodeMeta, days int) string {
 	return fmt.Sprintf("⏰ Tesen 节点临期：%s 将于 %s 到期（还剩 %d 天）%s", name, m.ExpireAt, days, cost)
 }
 
+// checkExpiry：检查全部节点到期情况并发送提醒
 func checkExpiry() {
 	if !hasAlertChannel() {
 		return // don't burn dedup before a channel exists
@@ -673,6 +712,7 @@ func checkExpiry() {
 	}
 }
 
+// apiNodeDelete：接口：删除远程节点
 func apiNodeDelete(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	nodesMu.Lock()
@@ -693,6 +733,7 @@ func apiNodeDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 404, map[string]any{"error": "节点不存在"})
 }
 
+// apiNodeContainers：接口：远程节点容器列表
 func apiNodeContainers(w http.ResponseWriter, r *http.Request) {
 	n, ok := findNode(r.PathValue("id"))
 	if !ok {
@@ -712,6 +753,7 @@ func apiNodeContainers(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(raw)
 }
 
+// apiNodeContainerAction：接口：远程容器启动/停止/重启
 func apiNodeContainerAction(w http.ResponseWriter, r *http.Request) {
 	n, ok := findNode(r.PathValue("id"))
 	if !ok {
@@ -735,6 +777,7 @@ func apiNodeContainerAction(w http.ResponseWriter, r *http.Request) {
 
 // ---------- batch actions / exec / ports / disk rank ----------
 
+// apiContainerBatch：接口：批量启动/停止/重启容器，逐个汇报成败
 func apiContainerBatch(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		IDs    []string `json:"ids"`
@@ -785,6 +828,7 @@ func apiContainerBatch(w http.ResponseWriter, r *http.Request) {
 }
 
 // one-shot exec: admin-only, UI double-confirm, 20s timeout, output capped
+// apiContainerExec：接口：容器内执行一条命令（终端，二次确认+超时）
 func apiContainerExec(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Cmd string `json:"cmd"`
@@ -832,6 +876,7 @@ func apiContainerExec(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"output": out, "exit_code": exit})
 }
 
+// apiPorts：接口：全部已发布端口一览
 func apiPorts(w http.ResponseWriter, r *http.Request) {
 	var list []containerListItem
 	if err := dockerJSON(r.Context(), "GET", "/containers/json?all=1", nil, &list); err != nil {
@@ -866,6 +911,7 @@ func apiPorts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ports": ports})
 }
 
+// apiDiskRank：接口：磁盘占用排行（镜像/容器/卷/目录）
 func apiDiskRank(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var df struct {
@@ -961,9 +1007,35 @@ func apiDiskRank(w http.ResponseWriter, r *http.Request) {
 var (
 	alertMu   sync.Mutex
 	alertLast = map[string]time.Time{} // key -> last notified
+	alertOver = map[string]time.Time{} // key -> first over-threshold time
 	healthWas = map[string]string{}    // container -> last state/health
 )
 
+// alertSustained：持续超阈值判定（连续超阈值满 3 分钟才返回 true，
+// 回落到阈值内立即清零，避免瞬时尖峰刷屏）
+func alertSustained(key string, over bool) bool {
+	alertMu.Lock()
+	defer alertMu.Unlock()
+	if !over {
+		delete(alertOver, key)
+		return false
+	}
+	if _, ok := alertOver[key]; !ok {
+		alertOver[key] = time.Now()
+		return false
+	}
+	return time.Since(alertOver[key]) >= 3*time.Minute
+}
+
+// alertClearOver：清掉某容器的持续超阈值计时（容器停止/告警关闭时）
+func alertClearOver(name string) {
+	alertMu.Lock()
+	delete(alertOver, "cpu:"+name)
+	delete(alertOver, "mem:"+name)
+	alertMu.Unlock()
+}
+
+// alertOnce：告警去重发送（同容器冷却期内不重复）
 func alertOnce(key, text string) {
 	// No reachable channel: don't burn the cooldown, so the alert
 	// still fires once a channel is configured (P2-10).
@@ -971,7 +1043,7 @@ func alertOnce(key, text string) {
 		return
 	}
 	alertMu.Lock()
-	if time.Since(alertLast[key]) < 30*time.Minute {
+	if time.Since(alertLast[key]) < 2*time.Hour {
 		alertMu.Unlock()
 		return
 	}
@@ -980,6 +1052,7 @@ func alertOnce(key, text string) {
 	alertNotify(text)
 }
 
+// alertLoop：资源告警+健康巡检后台循环（每分钟）
 func alertLoop() {
 	for {
 		time.Sleep(60 * time.Second)
@@ -987,6 +1060,9 @@ func alertLoop() {
 		s := settings
 		setMu.Unlock()
 		if !s.AlertEnabled {
+			alertMu.Lock()
+			alertOver = map[string]time.Time{}
+			alertMu.Unlock()
 			continue
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
@@ -1011,27 +1087,31 @@ func alertLoop() {
 			alertMu.Lock()
 			healthWas[name] = stateKey
 			alertMu.Unlock()
-			// Bad state alerts even on first sight; the 30min
+			// Bad state alerts even on first sight; the 2h
 			// cooldown in alertOnce prevents spam (P2-10).
 			if c.State == "dead" || c.State == "restarting" || health == "unhealthy" {
 				alertOnce("health:"+name+stateKey,
 					fmt.Sprintf("⚠ Tesen 健康巡检：容器 %s 状态 %s（健康 %s）", name, c.State, health))
 			}
 			if c.State != "running" {
+				alertClearOver(name)
 				continue
 			}
 			cpu, memUsed, memLimitHost, _, _, _, _ := containerStats(ctx, c.ID)
 			// CPU%口径：占容器上限的比例；无上限按单核（cpu 本身
 			// 即单核百分比，100% = 1 核）(P2-10).
+			if s.AlertCPUPct <= 0 {
+				alertSustained("cpu:"+name, false)
+			}
 			if s.AlertCPUPct > 0 {
 				eff, basis := cpu, "单核口径（无上限）"
 				if cpuLimit > 0 {
 					eff = cpu / cpuLimit
 					basis = fmt.Sprintf("上限 %.2f 核", cpuLimit)
 				}
-				if eff > s.AlertCPUPct {
+				if alertSustained("cpu:"+name, eff > s.AlertCPUPct) {
 					alertOnce("cpu:"+name,
-						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s CPU %.1f%%（%s，实际 %.1f%%）超过阈值 %.0f%%",
+						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s CPU %.1f%%（%s，实际 %.1f%%）持续 3 分钟超过阈值 %.0f%%",
 							name, eff, basis, cpu, s.AlertCPUPct))
 				}
 			}
@@ -1044,11 +1124,13 @@ func alertLoop() {
 			}
 			if s.AlertMemPct > 0 && memLimit > 0 {
 				pct := float64(memUsed) / float64(memLimit) * 100
-				if pct > s.AlertMemPct {
+				if alertSustained("mem:"+name, pct > s.AlertMemPct) {
 					alertOnce("mem:"+name,
-						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s 内存 %.1f%%（%s）超过阈值 %.0f%%",
+						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s 内存 %.1f%%（%s）持续 3 分钟超过阈值 %.0f%%",
 							name, pct, memBasis, s.AlertMemPct))
 				}
+			} else {
+				alertSustained("mem:"+name, false)
 			}
 		}
 		cancel()

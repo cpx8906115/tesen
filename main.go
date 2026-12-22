@@ -1,7 +1,7 @@
-// Tesen: standalone lightweight Docker manager (single
-// binary + embedded page, Docker API over /var/run/docker.sock).
-// Independent from Tesea: own admin password (first-run setup),
-// own session cookie. Admin-only surface.
+// Tesen：独立轻量 Docker 管理器（单二进制 + 内嵌网页，
+// 通过 /var/run/docker.sock 调用 Docker API）。
+// 独立管理员密码（首次打开设置）、独立登录会话，仅管理员可用。
+// 本文件：入口、认证、容器/日志/镜像/更新/清理接口。
 package main
 
 import (
@@ -32,8 +32,11 @@ import (
 	"time"
 )
 
-const version = "0.7.7"
+// version：当前版本号
+const version = "0.7.17"
 
+// indexHTML：内嵌的前端页面（单文件网页界面）
+//
 //go:embed index.html
 var indexHTML string
 
@@ -43,6 +46,7 @@ var (
 	selfName = env("SELF_NAME", "tesen")
 )
 
+// env：读取环境变量，未设置时返回默认值
 func env(k, d string) string {
 	if v := os.Getenv(k); v != "" {
 		return v
@@ -51,6 +55,7 @@ func env(k, d string) string {
 }
 
 // ---------- auth ----------
+// authState：管理员认证状态（密码哈希、会话密钥等）
 type authState struct {
 	Salt   string `json:"salt"`
 	Hash   string `json:"hash"`
@@ -75,8 +80,10 @@ var (
 	loginFails = map[string][]time.Time{}
 )
 
+// authFile：认证数据文件路径
 func authFile() string { return filepath.Join(dataDir, "auth.json") }
 
+// loadAuth：启动时加载认证数据
 func loadAuth() {
 	raw, err := os.ReadFile(authFile())
 	if err != nil {
@@ -90,6 +97,7 @@ func loadAuth() {
 	}
 }
 
+// saveAuth：保存认证数据到磁盘
 func saveAuth(a *authState) error {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
@@ -98,6 +106,7 @@ func saveAuth(a *authState) error {
 	return os.WriteFile(authFile(), raw, 0o600)
 }
 
+// hashPw：用盐值哈希管理员密码
 func hashPw(salt, pw string) string {
 	h := sha256.Sum256([]byte(salt + "\x00" + pw))
 	// cheap stretching
@@ -107,12 +116,14 @@ func hashPw(salt, pw string) string {
 	return hex.EncodeToString(h[:])
 }
 
+// randHex：生成随机十六进制字符串（令牌/验证码用）
 func randHex(n int) string {
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
+// sessionToken：生成登录会话令牌
 func sessionToken() string {
 	secret, _ := authSecret.Load().(string)
 	mac := hmac.New(sha256.New, []byte(secret))
@@ -120,6 +131,7 @@ func sessionToken() string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
+// authed：判断请求是否已登录
 func authed(r *http.Request) bool {
 	authMu.Lock()
 	ready := auth != nil
@@ -135,6 +147,7 @@ func authed(r *http.Request) bool {
 }
 
 // revokeSessions bumps the epoch and persists it; old cookies die.
+// revokeSessions：吊销全部登录会话（改密/退出后失效）
 func revokeSessions() error {
 	authMu.Lock()
 	defer authMu.Unlock()
@@ -147,6 +160,7 @@ func revokeSessions() error {
 }
 
 // clientIP strips the source port (login throttle key, P1-4).
+// clientIP：取客户端 IP（登录限速用）
 func clientIP(r *http.Request) string {
 	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
 		return host
@@ -154,6 +168,7 @@ func clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+// shortID：容器 ID 缩写显示
 func shortID(id string) string {
 	id = strings.TrimPrefix(id, "sha256:")
 	if len(id) > 12 {
@@ -162,6 +177,7 @@ func shortID(id string) string {
 	return id
 }
 
+// containerName：取容器显示名
 func containerName(c containerListItem) string {
 	if len(c.Names) > 0 {
 		return strings.TrimPrefix(c.Names[0], "/")
@@ -169,6 +185,7 @@ func containerName(c containerListItem) string {
 	return ""
 }
 
+// requireAuth：登录鉴权中间件：未登录返回 401
 func requireAuth(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !authed(r) {
@@ -179,6 +196,7 @@ func requireAuth(fn http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// writeJSON：以 JSON 形式写响应
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(code)
@@ -187,10 +205,12 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 // readJSON decodes the request body; on failure it writes 400/413
 // and returns false — callers must not persist anything then (P1-2).
+// readJSON：读取 JSON 请求体（默认大小上限）
 func readJSON(w http.ResponseWriter, r *http.Request, v any) bool {
 	return readJSONLimit(w, r, v, 1<<20)
 }
 
+// readJSONLimit：读取 JSON 请求体并限制大小，超限/非法直接报错不落盘
 func readJSONLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	r.Body = http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(r.Body)
@@ -221,6 +241,7 @@ var dockerClient = &http.Client{
 // registryClient bounds registry manifest/token calls (P3).
 var registryClient = &http.Client{Timeout: 30 * time.Second}
 
+// dockerDo：通过 Unix 套接字调用 Docker API
 func dockerDo(ctx context.Context, method, path string, body io.Reader) (int, []byte, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		// Bound every Docker call; image pulls get the long leash.
@@ -244,6 +265,7 @@ func dockerDo(ctx context.Context, method, path string, body io.Reader) (int, []
 	return resp.StatusCode, raw, err
 }
 
+// dockerJSON：调用 Docker API 并解析 JSON 响应
 func dockerJSON(ctx context.Context, method, path string, body any, out any) error {
 	var rd io.Reader
 	if body != nil {
@@ -263,6 +285,7 @@ func dockerJSON(ctx context.Context, method, path string, body any, out any) err
 	return nil
 }
 
+// containerListItem：Docker 容器列表项结构
 type containerListItem struct {
 	ID      string   `json:"Id"`
 	Names   []string `json:"Names"`
@@ -279,12 +302,13 @@ type containerListItem struct {
 	} `json:"Ports"`
 }
 
+// containerInspect：Docker 容器详情结构
 type containerInspect struct {
 	ID      string `json:"Id"`
 	Name    string `json:"Name"`
 	Image   string `json:"Image"`
 	LogPath string `json:"LogPath"`
-	State struct {
+	State   struct {
 		Status    string `json:"Status"`
 		Running   bool   `json:"Running"`
 		StartedAt string `json:"StartedAt"`
@@ -305,10 +329,17 @@ type containerInspect struct {
 	rawHostConfig json.RawMessage
 }
 
+// errContainerNotFound：容器不存在（多半是重建后旧 ID 失效）
+var errContainerNotFound = errors.New("container not found")
+
+// inspect：查单个容器详情（id 可为容器 ID 或容器名）
 func inspect(ctx context.Context, id string) (*containerInspect, map[string]any, error) {
 	code, raw, err := dockerDo(ctx, "GET", "/containers/"+url.PathEscape(id)+"/json", nil)
 	if err != nil {
 		return nil, nil, err
+	}
+	if code == 404 {
+		return nil, nil, fmt.Errorf("%w: %s", errContainerNotFound, id)
 	}
 	if code >= 300 {
 		return nil, nil, fmt.Errorf("inspect %s: %d %s", id, code, strings.TrimSpace(string(raw)))
@@ -325,6 +356,37 @@ func inspect(ctx context.Context, id string) (*containerInspect, map[string]any,
 	return &ci, full, nil
 }
 
+// resolveContainerByName：按容器名解析当前容器，不信前端缓存的旧 ID。
+// 容器重建（更新/部署）后 ID 会变、名字不变，页面未刷新时前端
+// 拿旧 ID 请求必 404；有名字时先按名查当前 ID，名字查不到再
+// 回退旧 ID（容器可能已改名），都查不到返回 errContainerNotFound。
+func resolveContainerByName(ctx context.Context, id, name string) (*containerInspect, map[string]any, error) {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "/")
+	if name != "" && name != id {
+		ci, full, err := inspect(ctx, name)
+		if err == nil {
+			return ci, full, nil
+		}
+		if !errors.Is(err, errContainerNotFound) {
+			return nil, nil, err
+		}
+	}
+	return inspect(ctx, id)
+}
+
+// writeContainerErr：容器解析失败的统一响应（404 给友好提示）
+func writeContainerErr(w http.ResponseWriter, err error) {
+	if errors.Is(err, errContainerNotFound) {
+		writeJSON(w, 404, map[string]any{
+			"error": "容器已重建或不存在，请刷新页面后重试",
+			"code":  "container_not_found",
+		})
+		return
+	}
+	writeJSON(w, 502, map[string]any{"error": err.Error()})
+}
+
+// statsResp：容器资源统计响应结构
 type statsResp struct {
 	CPUStats struct {
 		CPUUsage struct {
@@ -358,6 +420,7 @@ type statsResp struct {
 	} `json:"memory_stats"`
 }
 
+// containerStats：查容器 CPU/内存/流量/磁盘 IO 实时占用
 func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, memLimit, netRx, netTx, blkRead, blkWrite uint64) {
 	var st statsResp
 	if err := dockerJSON(ctx, "GET", "/containers/"+id+"/stats?stream=false", nil, &st); err != nil {
@@ -391,6 +454,7 @@ func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, me
 	return cpuPct, memUsed, st.MemoryStats.Limit, netRx, netTx, blkRead, blkWrite
 }
 
+// apiContainers：接口：容器列表（含占用与 CPU 上限合计）
 func apiContainers(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var list []containerListItem
@@ -421,6 +485,7 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 		BlkRead     uint64   `json:"blk_read"`
 		BlkWrite    uint64   `json:"blk_write"`
 		Self        bool     `json:"self"`
+		LocalImage  bool     `json:"local_image"` // 本地构建镜像（无远程 digest，不拉取）
 	}
 	results := make([]out, len(list))
 	var wg sync.WaitGroup
@@ -464,6 +529,12 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 				totalNano += ci.HostConfig.NanoCpus
 				mu.Unlock()
 			}
+			var img struct {
+				RepoDigests []string `json:"RepoDigests"`
+			}
+			if err := dockerJSON(ctx, "GET", "/images/"+c.Image+"/json", nil, &img); err == nil {
+				o.LocalImage = len(img.RepoDigests) == 0
+			}
 			if c.State == "running" {
 				o.CPUPct, o.MemUsed, o.MemLimitEff, o.NetRx, o.NetTx, o.BlkRead, o.BlkWrite = containerStats(ctx, c.ID)
 			}
@@ -480,10 +551,11 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"containers": results, "ncpu": info.NCPU,
 		"cpu_limit_total": totalCores, "cpu_limit_pct": pct,
-		"over_limit": pct > 29,
+		"over_limit": pct > 26,
 	})
 }
 
+// apiContainerAction：接口：容器启动/停止/重启
 func apiContainerAction(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	action := r.PathValue("action")
@@ -514,6 +586,7 @@ func apiContainerAction(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "action": action})
 }
 
+// logLine：结构化日志行（时间/级别/来源/内容）
 type logLine struct {
 	TS     string `json:"ts,omitempty"`
 	Stream string `json:"stream,omitempty"` // stdout | stderr | ""
@@ -528,6 +601,7 @@ var logDupTSRe = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\
 
 // parseLogLines turns demuxed segments into structured lines, splitting the
 // Docker RFC3339 timestamp prefix off each line.
+// parseLogLines：解析日志级别并去掉重复的时间戳
 func parseLogLines(segs []logLine) []logLine {
 	out := []logLine{}
 	var buf strings.Builder
@@ -570,6 +644,7 @@ func parseLogLines(segs []logLine) []logLine {
 	return out
 }
 
+// apiContainerLogs：接口：容器日志（结构化分列返回）
 func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	tailN, err := strconv.Atoi(r.URL.Query().Get("tail"))
@@ -581,18 +656,18 @@ func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	tail := strconv.Itoa(tailN)
 	ctx := r.Context()
-	ci, full, err := inspect(ctx, id)
+	// 按容器名解析当前 ID，前端缓存的旧 ID（重建后失效）不可信
+	ci, full, err := resolveContainerByName(ctx, id, r.URL.Query().Get("name"))
 	if err != nil {
-		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		writeContainerErr(w, err)
 		return
 	}
 	tty := false
 	if cfg, ok := full["Config"].(map[string]any); ok {
 		tty, _ = cfg["Tty"].(bool)
 	}
-	_ = ci
 	code, raw, err := dockerDo(ctx, "GET",
-		"/containers/"+url.PathEscape(id)+"/logs?stdout=1&stderr=1&timestamps=1&tail="+tail, nil)
+		"/containers/"+url.PathEscape(ci.ID)+"/logs?stdout=1&stderr=1&timestamps=1&tail="+tail, nil)
 	if err != nil || code >= 300 {
 		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("日志读取失败 %d %s", code, strings.TrimSpace(string(raw)))})
 		return
@@ -616,11 +691,13 @@ func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
 		b.WriteString(l.Text)
 		b.WriteByte('\n')
 	}
-	writeJSON(w, 200, map[string]any{"logs": b.String(), "lines": lines})
+	writeJSON(w, 200, map[string]any{"logs": b.String(), "lines": lines,
+		"id": shortID(ci.ID), "name": strings.TrimPrefix(ci.Name, "/")})
 }
 
 // demuxLogSegments strips Docker's 8-byte multiplexed stream headers,
 // keeping the stdout/stderr origin of each frame.
+// demuxLogSegments：拆分 Docker 日志的 stdout/stderr 分段
 func demuxLogSegments(raw []byte) []logLine {
 	var segs []logLine
 	for len(raw) >= 8 {
@@ -647,6 +724,7 @@ func demuxLogSegments(raw []byte) []logLine {
 }
 
 // demuxLogs is the plain-text form (TG /logs command).
+// demuxLogs：把 Docker 日志分段拼成纯文本
 func demuxLogs(raw []byte) string {
 	var b strings.Builder
 	for _, seg := range demuxLogSegments(raw) {
@@ -662,11 +740,23 @@ var logPathRe = regexp.MustCompile(`^/.*/containers/([0-9a-f]{64})/([0-9a-f]{64}
 // (mounted at DOCKER_LOG_ROOT) and removes rotated copies. The container
 // keeps running; Docker appends new entries after the truncation point.
 // Path is strictly validated against the inspected container id.
+// apiContainerLogsClear：接口：一键清空容器日志文件（二次确认后截断）
 func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	ci, _, err := inspect(r.Context(), id)
+	// 容器名可走请求体 {"name":...} 或 ?name=；按名解析当前 ID，
+	// 前端缓存的旧 ID（容器重建后失效）不可信
+	name := r.URL.Query().Get("name")
+	if r.Body != nil {
+		var body struct {
+			Name string `json:"name"`
+		}
+		if json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body) == nil && body.Name != "" {
+			name = body.Name
+		}
+	}
+	ci, _, err := resolveContainerByName(r.Context(), id, name)
 	if err != nil {
-		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		writeContainerErr(w, err)
 		return
 	}
 	m := logPathRe.FindStringSubmatch(ci.LogPath)
@@ -702,9 +792,8 @@ func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, 200, map[string]any{"ok": true, "cleared_bytes": cleared, "rotated_removed": rotated,
-		"name": strings.TrimPrefix(ci.Name, "/")})
+		"id": shortID(ci.ID), "name": strings.TrimPrefix(ci.Name, "/")})
 }
-
 
 // networkHasUserSubnet reports whether the network's IPAM has a
 // user-configured subnet. Docker rejects user-specified endpoint IPs
@@ -717,6 +806,7 @@ func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
 // it); the create/connect retry-without-IPAMConfig below is the
 // authoritative fallback. On any doubt the IP is dropped (container
 // gets a fresh DHCP address) rather than failing the recreate.
+// networkHasUserSubnet：判断网络是否有用户自定义子网（决定能否保留静态 IP）
 func networkHasUserSubnet(ctx context.Context, name string) bool {
 	var nw struct {
 		IPAM struct {
@@ -741,6 +831,7 @@ func networkHasUserSubnet(ctx context.Context, name string) bool {
 // accepts a single endpoint reliably), start, remove old.
 // Every step verifies the Docker status code; rollback failures
 // are reported as such, never as success (P1-5).
+// apiContainerRecreate：接口：拉取新镜像并按原参数重建容器，失败自动回滚
 func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx := r.Context()
@@ -929,6 +1020,7 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// splitImageRef：拆分镜像引用为仓库/镜像名/标签
 func splitImageRef(ref string) (registry, repo, tag string) {
 	tag = "latest"
 	name := ref
@@ -953,7 +1045,30 @@ func splitImageRef(ref string) (registry, repo, tag string) {
 	return
 }
 
+// isLocalProductImage：本地构建的产品镜像（tesea/tesen，无注册表
+// 主机前缀）绝不拉取——远程不存在同名仓库，拉取必失败刷屏；
+// 带注册表主机的同名镜像（如 ghcr.io/.../tesea）不受影响。
+func isLocalProductImage(ref string) bool {
+	name := ref
+	if i := strings.Index(name, "@"); i >= 0 {
+		name = name[:i]
+	}
+	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
+		name = name[:i]
+	}
+	parts := strings.Split(name, "/")
+	if len(parts) > 1 && (strings.Contains(parts[0], ".") || strings.Contains(parts[0], ":") || parts[0] == "localhost") {
+		return false // 带注册表主机，是远程镜像
+	}
+	base := strings.ToLower(parts[len(parts)-1])
+	return base == "tesea" || base == "tesen"
+}
+
+// pullImage：拉取镜像（本地产品镜像硬拦截，绝不发出拉取请求）
 func pullImage(ctx context.Context, ref string) error {
+	if isLocalProductImage(ref) {
+		return fmt.Errorf("本地镜像 %s 不拉取（本地构建，无远程仓库）", ref)
+	}
 	var q url.Values
 	if strings.Contains(ref, "@") {
 		// Digest ref: pull by digest, no tag parameter (P1-5).
@@ -985,6 +1100,7 @@ func pullImage(ctx context.Context, ref string) error {
 	return nil
 }
 
+// imageItem：镜像列表项结构
 type imageItem struct {
 	ID          string   `json:"Id"`
 	RepoTags    []string `json:"RepoTags"`
@@ -993,6 +1109,7 @@ type imageItem struct {
 	Created     int64    `json:"Created"`
 }
 
+// apiImages：接口：镜像列表
 func apiImages(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var imgs []imageItem
@@ -1039,6 +1156,7 @@ func apiImages(w http.ResponseWriter, r *http.Request) {
 }
 
 // remoteDigest queries the registry manifest digest for a ref.
+// remoteDigest：查远程镜像摘要（判断是否有更新）
 func remoteDigest(ctx context.Context, ref string) (string, error) {
 	registry, repo, tag := splitImageRef(ref)
 	manifestURL := "https://" + registry + "/v2/" + repo + "/manifests/" + tag
@@ -1090,6 +1208,7 @@ var ansiRe = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 var challengeRe = regexp.MustCompile(`(\w+)="([^"]*)"`)
 
+// fetchRegistryToken：向镜像仓库换取拉取令牌
 func fetchRegistryToken(ctx context.Context, challenge string) (string, error) {
 	params := map[string]string{}
 	for _, m := range challengeRe.FindAllStringSubmatch(challenge, -1) {
@@ -1131,6 +1250,7 @@ func fetchRegistryToken(ctx context.Context, challenge string) (string, error) {
 	return "", fmt.Errorf("registry token 获取失败 %d", resp.StatusCode)
 }
 
+// apiCheckUpdates：接口：检查全部容器镜像是否有更新
 func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var imgs []imageItem
@@ -1140,7 +1260,7 @@ func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 	}
 	type result struct {
 		Ref    string `json:"ref"`
-		Status string `json:"status"` // latest|update|unknown
+		Status string `json:"status"` // latest|update|skipped|unknown
 		Detail string `json:"detail,omitempty"`
 	}
 	seen := map[string]bool{}
@@ -1169,15 +1289,17 @@ func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			if len(digests) == 0 {
-				results[i] = result{ref, "unknown", "本地镜像，无远程"}
+			if isLocalProductImage(ref) || len(digests) == 0 {
+				// 本地构建镜像（含 tesea/tesen 各版本与回滚标签）无远程
+				// 仓库可查，属正常跳过，不算「无法确认」。
+				results[i] = result{ref, "skipped", "本地构建，无远程仓库，已跳过"}
 				return
 			}
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
 			remote, err := remoteDigest(cctx, ref)
 			if err != nil {
-				results[i] = result{ref, "unknown", "远程查不到（本地镜像或网络）: " + err.Error()}
+				results[i] = result{ref, "unknown", "远程查询失败: " + err.Error()}
 				return
 			}
 			for _, d := range digests {
@@ -1185,10 +1307,6 @@ func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 					results[i] = result{ref, "latest", ""}
 					return
 				}
-			}
-			if len(digests) == 0 {
-				results[i] = result{ref, "unknown", "本地无 digest 记录"}
-				return
 			}
 			results[i] = result{ref, "update", "远程 digest 已变化"}
 		}(i, item.ref, item.digests)
@@ -1198,6 +1316,7 @@ func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"results": results})
 }
 
+// apiPull：接口：拉取指定镜像
 func apiPull(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Image string `json:"image"`
@@ -1216,6 +1335,7 @@ func apiPull(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// apiSystemDF：接口：Docker 磁盘占用汇总
 func apiSystemDF(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	var df struct {
@@ -1275,6 +1395,7 @@ func apiSystemDF(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// apiPrune：接口：清理无标签/未使用镜像（勾选才删）
 func apiPrune(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Images   bool     `json:"images"`
@@ -1356,6 +1477,7 @@ func apiPrune(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, out)
 }
 
+// main：程序入口：加载数据、启动后台循环、注册路由、监听端口
 func main() {
 	if agentMode() {
 		runAgent()
@@ -1551,6 +1673,7 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
+// setSession：写入登录会话 Cookie
 func setSession(w http.ResponseWriter) {
 	http.SetCookie(w, &http.Cookie{
 		Name: "td_session", Value: sessionToken(), Path: "/",
