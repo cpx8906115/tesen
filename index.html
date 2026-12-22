@@ -228,6 +228,10 @@ white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ccard.nodecard .acts button{width:auto;height:auto;white-space:nowrap;flex:0 1 auto}
 [data-traf-rate]{font-variant-numeric:tabular-nums;transition:color .3s}
 [data-traf-rate].tick{color:var(--acc)}
+.trafbar{display:block;height:6px;border-radius:99px;background:var(--line);margin-top:5px;overflow:hidden}
+.trafbar i{display:block;height:100%;border-radius:99px;background:var(--acc);transition:width .6s ease}
+.trafbar.tx i{background:var(--ok)}
+.trafbar.over i{background:var(--bad)}
 .batchrow button.icon-only{width:40px;height:36px;padding:0}
 .ccard .batchsel{appearance:none;-webkit-appearance:none;width:20px;height:20px;margin:0;flex:0 0 auto;border-radius:50%;border:2px solid var(--line2);background:transparent;cursor:pointer;position:relative;vertical-align:-4px}
 .ccard .batchsel:checked{background:var(--acc);border-color:var(--acc)}
@@ -351,6 +355,205 @@ border-radius:24px;padding:36px 26px 28px;text-align:center;box-shadow:var(--sha
 .pwwrap .eye{position:absolute;right:6px;top:50%;transform:translateY(-50%);width:40px;height:40px;min-height:40px;
 border:0;background:transparent;color:var(--mut);padding:0}
 .login-card button.primary{width:100%;min-height:52px;font-size:15px;margin-top:4px}
+.addnode-head{display:flex;align-items:center;gap:8px;width:100%;background:none;border:0;padding:0;text-align:left;cursor:pointer;color:inherit;font:inherit}
+.addnode-head .chev{margin-left:auto;transition:transform .2s}
+.addnode-body{display:none}
+.addnode-body.on{display:block}
+/* 添加节点：步骤卡片 */
+.steps{margin-top:14px;display:flex;flex-direction:column;gap:0}
+.step{position:relative;padding:0 0 18px 40px}
+.step::before{content:"";position:absolute;left:14px;top:32px;bottom:2px;width:2px;border-radius:2px;background:linear-gradient(180deg,var(--acc),var(--line))}
+.step:last-child::before{display:none}
+.step:last-child{padding-bottom:2px}
+.stepnum{position:absolute;left:0;top:0;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;
+font-size:13px;font-weight:850;color:#fff;background:linear-gradient(140deg,var(--acc),var(--acc-dark));
+box-shadow:0 4px 12px rgba(37,99,235,.35)}
+.stept{font-weight:800;font-size:14.5px;display:flex;align-items:center;gap:7px;min-height:30px;flex-wrap:wrap}
+.stepd{color:var(--mut);font-size:12.5px;margin:1px 0 10px}
+.seg{display:flex;background:var(--mutbg);border:1px solid var(--line);border-radius:14px;padding:4px;gap:4px}
+.seg button{flex:1;min-height:42px;border:0;border-radius:11px;background:transparent;color:var(--mut);
+font-size:13.5px;font-weight:700;padding:6px 4px}
+.seg button.on{background:var(--card);color:var(--tx);box-shadow:0 2px 8px rgba(0,0,0,.18),inset 0 0 0 1px var(--line2)}
+.seg button .rec{font-size:10.5px;font-weight:800;color:var(--ok);background:var(--ok-bg);
+border-radius:99px;padding:1px 7px;margin-left:2px}
+.cmdbox{position:relative;background:linear-gradient(160deg,#12161f,#0b0e13);border:1px solid rgba(255,255,255,.14);
+border-radius:16px;padding:13px 14px 13px 15px;box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 6px 18px rgba(0,0,0,.22)}
+.cmdbox .cmdhead{display:flex;align-items:center;gap:6px;margin-bottom:9px}
+.cmdbox .cdot{width:9px;height:9px;border-radius:50%}
+.cmdbox .clb{color:rgba(215,222,233,.55);font-size:11px;font-weight:700;letter-spacing:.05em;margin-left:3px}
+.cmdbox code{display:block;background:none;border:0;padding:0;color:#d7dee9;
+font:12px/1.65 ui-monospace,SFMono-Regular,Menlo,monospace;word-break:break-all;white-space:pre-wrap}
+.cmdbox code .tok{color:#f2a93b}
+.cmdacts{display:flex;gap:7px;margin-top:11px;flex-wrap:wrap}
+.cmdacts button{min-height:38px;padding:6px 14px;border-radius:11px;font-size:13px;
+background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.18);color:#eef2f8}
+.cmdacts button:hover{background:rgba(255,255,255,.16);color:#fff;border-color:rgba(255,255,255,.35)}
+.cmdacts button.copied{background:rgba(74,222,128,.2);border-color:rgba(74,222,128,.5);color:#86efac}
+.tokrow{display:flex;align-items:center;gap:8px;margin-top:10px;flex-wrap:wrap}
+.tokrow .tlb2{color:var(--mut);font-size:12px;font-weight:700}
+.tokrow code{font-size:11.5px;color:var(--mut)}
+.installpanel{display:none}
+.installpanel.on{display:block;animation:page-in .18s var(--ease) both}
+.dockeropt{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-top:11px;
+background:var(--tile);border:1px solid var(--tile-line);border-radius:13px;padding:9px 13px}
+.dockeropt .dt{font-size:13px;font-weight:700}
+.dockeropt .dd{color:var(--mut);font-size:11.5px;margin-top:1px}
+.pendbox{display:none;margin:2px 0 10px;padding:11px 13px;border-radius:13px;font-size:13px;
+background:var(--ok-bg);border:1px solid var(--ok);color:var(--tx);word-break:break-all}
+.pendbox.on{display:block}
+.addform input{margin:5px 0}
+/* 节点卡头部重做 */
+.ccard.nodecard{padding:18px 16px 15px 21px;border-radius:24px}
+.ccard.nodecard .chead{gap:13px;align-items:center}
+.avwrap{position:relative;flex:0 0 auto;line-height:0}
+.ccard.nodecard .avatar{width:54px;height:54px;border-radius:17px;font-size:23px;
+box-shadow:0 8px 20px rgba(15,23,42,.22),inset 0 1px 0 rgba(255,255,255,.28)}
+.avdot{position:absolute;right:-3px;bottom:-3px;width:15px;height:15px;border-radius:50%;
+background:#9ca3af;border:3px solid var(--card);box-sizing:border-box}
+.avdot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
+.ccard.nodecard .cname{font-size:19px;font-weight:850;letter-spacing:.01em;line-height:1.2}
+.ccard.nodecard .cimg{font-size:12px;margin-top:4px;color:var(--ph);
+font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:-.01em}
+.ccard.nodecard .badge{height:26px;padding:0 10px;font-size:11.5px;font-weight:750;flex:0 0 auto}
+.nodechips{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:15px;padding-top:14px;
+border-top:1px dashed var(--line)}
+.nchip{display:flex;flex-direction:column;align-items:flex-start;gap:2px;min-width:0;
+padding:9px 12px;border-radius:14px;background:var(--tile);border:1px solid var(--tile-line);
+font-variant-numeric:tabular-nums}
+.nchip .nl{font-size:10.5px;font-weight:750;letter-spacing:.07em;color:var(--ph);line-height:1.2}
+.nchip b{color:var(--tx);font-size:13.5px;font-weight:750;line-height:1.3;max-width:100%;
+white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nchip.acc{background:var(--acc-soft);border-color:transparent}
+.nchip.acc .nl{color:var(--acc)}
+.nchip.ok{background:var(--ok-bg);border-color:transparent;color:var(--ok)}
+.ccard.nodecard .grid{gap:8px;margin-top:11px}
+.ccard.nodecard .grid>span{border-radius:13px;padding:8px 11px;font-size:12px;white-space:normal;
+background:linear-gradient(160deg,var(--tile),transparent);line-height:1.5}
+.ccard.nodecard .grid>span .tl{display:block;font-size:10.5px;font-weight:750;letter-spacing:.06em;
+color:var(--ph);margin-bottom:1px}
+.ccard.nodecard .grid>span .tv{font-size:13px;font-weight:700;color:var(--tx)}
+.ccard.nodecard .grid>span.month{grid-column:1/-1;border-color:var(--line2);
+background:linear-gradient(120deg,var(--acc-soft),transparent 65%)}
+.ccard.nodecard .trafbar{height:7px;margin-top:7px}
+.ccard.nodecard .trafbar i{background:linear-gradient(90deg,var(--acc),#60a5fa)}
+.ccard.nodecard .trafbar.tx i{background:linear-gradient(90deg,var(--ok),var(--teal))}
+.ccard.nodecard .trafbar.over i{background:linear-gradient(90deg,var(--bad),#f59e0b)}
+.ccard.nodecard .acts{gap:8px}
+.ccard.nodecard .acts button{min-height:40px;padding:8px 14px;border-radius:12px;font-size:13px}
+.ccard.nodecard .acts button.filebtn{background:var(--acc-soft);border-color:transparent;color:var(--acc);font-weight:750}
+.ccard.nodecard{background:linear-gradient(165deg,var(--card),var(--tile) 140%);box-shadow:0 10px 28px rgba(15,23,42,.07)}
+.ccard.nodecard .chead{cursor:pointer;-webkit-tap-highlight-color:transparent}
+.nodechev{flex:0 0 auto;width:32px;height:32px;min-height:32px;padding:0;border-radius:50%;border:1px solid var(--tile-line);
+background:var(--tile);color:var(--mut);font-size:19px;line-height:1;display:grid;place-items:center;
+transition:transform .25s ease,background .2s}
+.nodechev:active{background:var(--acc-soft);color:var(--acc)}
+.ccard.nodecard.folded .nodechev{transform:rotate(-90deg)}
+.ccard.nodecard.folded .nodebody{display:none}
+.ccard.nodecard.folded{padding-bottom:16px}
+.nodesum{display:none;margin-top:9px;font-size:12px;font-weight:650;color:var(--mut);
+font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ccard.nodecard.folded .nodesum{display:block}
+.ccard.nodecard .grid>span .sub{display:block;font-size:11px;color:var(--ph);font-weight:600;margin-top:2px}
+.ccard.nodecard .grid>span.month .tv{font-size:16px}
+.ccard.nodecard .acts button{transition:transform .12s ease,background .2s}
+.ccard.nodecard .acts button:active{transform:scale(.96)}
+/* 确认添加表单美化 */
+.addform{display:flex;flex-direction:column;gap:2px}
+.addform .fld label{display:block;font-size:12px;font-weight:750;letter-spacing:.03em;margin:8px 0 0}
+.addform .fld input{margin:5px 0 2px;min-height:50px;border-radius:14px;padding:11px 14px}
+.addform .fld input:focus{border-color:var(--acc)}
+.addform .metaform{margin-top:6px;padding-top:4px;border-top:0}
+.addform .metaform input,.addform .metaform select{min-height:48px;border-radius:13px;padding:10px 12px}
+.addform #ndaddbtn{width:100%;min-height:52px;font-size:15px;border-radius:15px;margin-top:4px}
+.addform #ndresult{margin:8px 2px 2px;font-size:13px;min-height:1.2em}
+.metaform .mfgrid{gap:10px}
+.metaform input,.metaform select{min-height:46px;border-radius:12px}
+/* Agent 节点总览/紧凑行（Dockter 式） */
+.ovgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin:0 0 12px}
+.ovcard{display:flex;align-items:center;gap:9px;background:var(--card);border:1px solid var(--line);
+border-radius:99px;padding:12px 16px;font-size:14px;box-shadow:var(--shadow-card);font-variant-numeric:tabular-nums;min-width:0}
+.ovcard b{font-size:15px;white-space:nowrap}
+.ovic{display:grid;place-items:center;width:30px;height:30px;border-radius:50%;flex:0 0 auto;font-weight:900}
+.ovic.blue{color:var(--acc);background:var(--acc-soft)}.ovic.green{color:var(--ok);background:var(--ok-bg)}
+.nodesearch{display:flex;align-items:center;gap:9px;background:var(--card);border:1px solid var(--line);
+border-radius:14px;padding:0 14px;margin-bottom:12px;color:var(--mut)}
+.nodesearch input{border:0;background:none;min-height:48px;padding:0;flex:1;min-width:0}
+.nodesearch input:focus{outline:none;border:0;box-shadow:none}
+.ccard.nodecard{padding:14px 12px 14px 17px}
+.nrow{display:flex;align-items:flex-start;gap:4px}
+.nrow-main{flex:1;min-width:0;cursor:pointer;-webkit-tap-highlight-color:transparent}
+.nrow-l1{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-variant-numeric:tabular-nums}
+.nflag{font-size:19px;line-height:1}
+.nrow-name{font-size:16px;font-weight:800}
+.nrow-ic{color:var(--acc);display:inline-flex}.nrow-ic.warn{color:var(--warn)}
+.nstat{display:inline-flex;align-items:center;gap:3px;font-size:12px;color:var(--mut);font-weight:650}
+.nstat.cpu{color:#16a34a}.nstat.mem{color:var(--acc)}.nstat.disk{color:#d97706}
+.ndot{width:9px;height:9px;border-radius:50%;background:#9ca3af;margin-left:auto;flex:0 0 auto}
+.ndot.on{background:var(--ok);box-shadow:0 0 0 3px var(--ok-bg)}
+.nrow-l2{display:flex;gap:13px;flex-wrap:wrap;margin-top:7px;font-size:12.5px;font-variant-numeric:tabular-nums;color:var(--mut)}
+.nrow-l2 .up{color:#dc2626}.nrow-l2 .down{color:#16a34a}
+.nrow-l2 .cum.up{color:#e11d48}.nrow-l2 .cum.down{color:#059669}
+.nrow-addr{color:var(--ph);font-family:ui-monospace,Menlo,monospace;font-size:11.5px;word-break:break-all}
+.nrow-l3{margin-top:8px;display:flex;gap:7px;align-items:center}
+.planbadge{font-size:11.5px;font-weight:750;border-radius:8px;padding:3px 10px}
+.planbadge.free{color:var(--ok);background:var(--ok-bg)}
+.planbadge.paid{color:var(--acc);background:var(--acc-soft)}
+.nrow-more{flex:0 0 auto;width:36px;height:40px;min-height:40px;padding:0;border:0;background:none;
+color:var(--acc);font-size:21px;font-weight:900;border-radius:10px}
+.ccard.nodecard .nodebody{display:none}
+.ccard.nodecard.open .nodebody{display:block}
+.installpick{display:flex;align-items:center;width:100%;min-height:50px;border-radius:14px;
+background:var(--tile);border:1px solid var(--tile-line);font-weight:750;font-size:14px;padding:10px 15px;text-align:left}
+.installpick .chev{margin-left:auto;color:var(--mut);font-size:19px}
+/* 底部选择表 */
+.sheet{position:absolute;left:0;right:0;bottom:0;max-height:82dvh;overflow:auto;background:var(--card);
+border-radius:24px 24px 0 0;padding:18px 14px calc(16px + env(safe-area-inset-bottom));
+box-shadow:var(--shadow-lg);animation:sheet-in .24s var(--ease) both}
+@keyframes sheet-in{from{transform:translateY(36px);opacity:.4}to{transform:none;opacity:1}}
+.sheet-t{font-size:16px;font-weight:800;text-align:center;margin-bottom:10px}
+.sheet-g{color:var(--mut);font-size:12.5px;font-weight:700;margin:14px 6px 4px}
+.sheet-item{display:flex;align-items:center;justify-content:flex-start;gap:11px;width:100%;min-height:52px;padding:10px 12px;
+background:none;border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left;font-size:15px;color:var(--tx)}
+.sheet-item.on{color:var(--acc);font-weight:800}
+.sheet-item.danger{color:var(--bad)}
+.sheet-check{margin-left:auto}
+/* 编辑弹窗三页签 */
+.modal.editmodal{width:min(470px,calc(100vw - 24px));padding:20px 18px}
+.modal.editmodal .mt .mx{margin-left:auto;width:36px;height:36px;min-height:36px;padding:0;border:0;background:none;font-size:17px;color:var(--mut)}
+.etabs{display:flex;gap:2px;border-bottom:1px solid var(--line);margin:14px -4px 6px;overflow-x:auto}
+.etab{flex:1;display:flex;align-items:center;justify-content:center;gap:6px;min-height:46px;border:0;background:none;
+border-bottom:2.5px solid transparent;border-radius:10px 10px 0 0;color:var(--mut);font-weight:700;font-size:14px;white-space:nowrap;padding:6px 4px}
+.etab.on{color:var(--acc);border-bottom-color:var(--acc);background:var(--acc-soft)}
+.epane{display:none;padding-top:8px}.epane.on{display:block}
+.epane .fld label{display:block;font-size:12.5px;font-weight:700;color:var(--mut);margin:11px 0 0}
+.epane .fld input,.epane .fld select{margin:5px 0 2px;min-height:50px;border-radius:13px;padding:11px 14px;width:100%}
+.epane .fhint{color:var(--ph);font-size:12px;margin:5px 2px 0;line-height:1.55}
+.epane label.switch{display:flex;margin-top:13px}
+.plan-note{display:flex;gap:10px;align-items:flex-start;background:var(--acc-soft);border:1.5px dashed var(--acc);
+border-radius:14px;padding:13px 15px;color:var(--acc);font-size:13.5px;line-height:1.6;margin:8px 0 4px}
+.pricewrap{display:flex;align-items:center;gap:8px}
+.pricewrap span{font-size:17px;color:var(--mut);font-weight:700}
+.chlegend{display:flex;gap:22px;justify-content:center;font-size:13px;color:var(--mut);margin:4px 0 8px}
+.chlegend .lg{display:inline-block;width:13px;height:13px;border-radius:50%;margin-right:6px;vertical-align:-2px}
+.chlegend .lg.up{background:#dcfce7;border:2px solid #22c55e}
+.chlegend .lg.down{background:#dbeafe;border:2px solid #3b82f6}
+.tchart{width:100%;height:auto;display:block}
+.chaxis{font-size:9.5px;fill:var(--ph)}
+.chtotal{text-align:center;font-size:14.5px;font-weight:700;margin-top:10px;line-height:1.65}
+.chtotal span{color:var(--mut);font-weight:600;font-size:13px}
+/* 节点文件管理 */
+.fpath{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-bottom:11px;
+background:var(--card);border:1px solid var(--line);border-radius:15px;padding:9px 12px;box-shadow:var(--shadow-card)}
+.fpath button{min-height:32px;padding:4px 10px;border-radius:9px;font-size:12.5px;border-color:transparent;background:transparent}
+.fpath button:hover{background:var(--nav-hover)}
+.fpath .sep{color:var(--ph);font-size:12px}
+.fpath .cur{font-weight:800;color:var(--acc)}
+.ftools{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:11px}
+.ftools button{min-height:42px;border-radius:12px}
+.frow.clickable{cursor:pointer}
+.frow.clickable:hover{background:var(--tile)}
+.frow .fname .lnk{color:var(--ph);font-size:11px;font-weight:600;margin-left:5px}
+
 .metaform{display:none;margin-top:10px;padding-top:10px;border-top:1px dashed var(--line2)}
 .metaform.on{display:block}
 .metaform .mfgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
@@ -456,6 +659,7 @@ border-radius:7px;padding:1px 6px;word-break:break-all}
  .rings{max-width:640px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+.updbar{height:10px;border-radius:6px;background:var(--border,#3333);overflow:hidden;margin:10px 0}.updbar i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .4s}
 </style></head><body>
 <!-- 应用根节点：全部页面由此渲染 -->
 <div id="app"></div>
@@ -465,7 +669,7 @@ border-radius:7px;padding:1px 6px;word-break:break-all}
 <script>
 const $=s=>document.querySelector(s);
 let tab='nav',gen=0,containers=[],contData=null,images=[],updates={},settings=null,sys=null,filePath='';
-let logId=null,logText='',logLines=[],logTimer=null,logStick=true,logTail=500,logName='',logLevel='all',logWrap=true;
+let logSeq=0,logId=null,logText='',logLines=[],logTimer=null,logStick=true,logTail=500,logName='',logLevel='all',logWrap=true;
 /* ---------- 图标（内嵌 SVG 描边） ---------- */
 const ICONS={
 home:'<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V21h14V9.5"/><path d="M9.5 21v-6h5v6"/>',
@@ -830,15 +1034,31 @@ async function act(id,action,name,self){
   toast(name+' 已'+label);
   if(g===gen)setTimeout(()=>{if(g===gen&&tab==='containers')loadContainers()},800)}
  catch(e){toast(e.message,'err')}}
+function showProgress(title,key){
+ const r=$('#modal-root');
+ r.innerHTML=`<div class="modal-scrim"></div><div class="modal" role="dialog" aria-modal="true">
+ <div class="mt"><span class="mic">${icon('download',18)}</span>${esc(title)}</div>
+ <div class="mb"><div id="updstage">准备中…</div><div class="updbar"><i id="updbar" style="width:2%"></i></div>
+ <div id="upddetail" style="opacity:.75;font-size:13px"></div></div></div>`;
+ r.classList.add('on');
+ const timer=setInterval(async()=>{try{const d=await api('/api/update-progress?key='+encodeURIComponent(key));
+  if(!d.found)return;const pr=d.progress;
+  const b=$('#updbar'),st=$('#updstage'),dt=$('#upddetail');
+  if(b)b.style.width=Math.max(2,pr.percent)+'%';
+  if(st)st.textContent=pr.stage+' '+pr.percent+'%';
+  if(dt)dt.textContent=pr.detail||'';
+ }catch(e){}},700);
+ return ()=>{clearInterval(timer);r.classList.remove('on');r.innerHTML=''};
+}
 async function recreate(id,name,self,isUpdate){
  if(self){await confirmDlg('不能重建自身','不能重建自身容器，请用 compose 更新。',{confirmText:'知道了',cancelText:'关闭'});return}
  if(!await confirmDlg(isUpdate?'更新容器':'拉取并重建',`${isUpdate?'拉取新镜像并按原参数重建':'拉取最新镜像并按原参数重建'} <b>${esc(name)}</b>？期间服务短暂中断，失败自动回滚。`,{confirmText:isUpdate?'更新':'重建'}))return;
- const g=gen;toast(isUpdate?'更新中…':'拉取并重建中…');
- try{const d=await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST'});
+ const g=gen;const closeP=showProgress((isUpdate?'更新 ':'重建 ')+name,name);
+ try{const d=await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST'});closeP();
   const c=containers.find(x=>x.id===id);if(c)delete updates[c.image];
   toast(name+(isUpdate?' 更新完成':' 重建完成')+(d.warning?'；'+d.warning:''),d.warning?'warn':'');
   if(g===gen&&tab==='containers')loadContainers()}
- catch(e){toast(e.message,'err')}}
+ catch(e){closeP();toast(e.message,'err')}}
 async function delContainer(id,name){
  if(!await confirmDlg('删除容器',`删除容器 <b>${esc(name)}</b>？数据卷不删，容器配置丢失不可恢复。`,{danger:true,confirmText:'删除'}))return;
  const g=gen;
@@ -958,16 +1178,18 @@ const LV_LABEL={error:'ERROR',warn:'WARN',info:'INFO',debug:'DEBUG',other:'其�
 function shownLogLines(){const q=($('#logq')?.value||'').toLowerCase();
  return logLines.filter(l=>(logLevel==='all'||l._lv===logLevel)
   &&(!q||(l.text||'').toLowerCase().includes(q)||cleanLogText(l).toLowerCase().includes(q)||fmtLogTS(l.ts).includes(q)))}
-async function fetchLogs(){const id=logId,g=gen;if(!id)return;
+async function fetchLogs(){const id=logId,g=gen,seq=++logSeq;if(!id)return;
  /* 带容器名，后端按名解析当前 ID（旧 ID 重建后失效）；回写新 ID */
- try{const d=await api(`/api/containers/${encodeURIComponent(id)}/logs?tail=${logTail}&name=${encodeURIComponent(logName||'')}`);
-  if(id!==logId||g!==gen)return;
+ try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),20000);
+  const d=await api(`/api/containers/${encodeURIComponent(id)}/logs?tail=${logTail}&name=${encodeURIComponent(logName||'')}`,{signal:ctl.signal}).finally(()=>clearTimeout(tm));
+  if(id!==logId||g!==gen||seq!==logSeq)return;
   if(d.id&&d.id!==logId){logId=d.id;const sel=$('#logsel');if(sel)sel.value=d.id}
   logText=localLogTime(d.logs||'');
   logLines=(d.lines&&d.lines.length)?d.lines
    :(d.logs||'').split('\n').filter(x=>x!=='').map(x=>({text:x}));
   logLines.forEach(l=>{l._p=parseLogText(l.text||'');l._lv=logLevelOf(l)});renderLogs()}
- catch(e){if(id!==logId||g!==gen)return;const p=$('#logpre');if(p)p.textContent=e.message}}
+ catch(e){if(id!==logId||g!==gen||seq!==logSeq)return;const p=$('#logpre');
+  if(p)p.innerHTML='日志加载失败：'+esc(e.name==='AbortError'?'超时（20 秒）':e.message)+' <button class="sm" onclick="fetchLogs()">重试</button>'}}
 function highlightLog(text,q){let h=esc(text);if(!q)return h;
  const re=new RegExp('('+q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','gi');
  return h.replace(re,'<mark>$1</mark>')}
@@ -1023,7 +1245,9 @@ async function clearLogs(){if(!logId)return;
  try{const d=await api('/api/containers/'+encodeURIComponent(logId)+'/logs/clear',
    {method:'POST',body:JSON.stringify({name:logName||''})});
   if(d.id)logId=d.id;
-  toast(`日志已清空，回收 ${fmtB(d.cleared_bytes||0)}`);logStick=true;fetchLogs()}
+  logSeq++;resetLogState();renderLogs();
+  toast(`日志已清空，回收 ${fmtB(d.cleared_bytes||0)}`);
+  logStick=true;setTimeout(fetchLogs,600);setTimeout(fetchLogs,2000)}
  catch(e){toast(e.status===404?'容器已重建或不存在，请刷新页面后重试':'清空失败：'+e.message,'err')}}
 function toggleFollow(){stopLog();const f=$('#follow');
  if(f&&f.checked)logTimer=setInterval(fetchLogs,3000)}
@@ -1035,42 +1259,53 @@ const CYCLES=[['','未设置'],['monthly','月付'],['quarterly','季付'],['sem
 const CURS=['CNY','USD','EUR','HKD','JPY','GBP','SGD','AUD','CAD','TWD','KRW'];
 const cycleLabel=c=>(CYCLES.find(x=>x[0]===c)||[])[1]||'未设置';
 const fmtRate=n=>n==null?'采样中':fmtB(n)+'/s';
+const trafPct=n=>n==null||n<=0?0:Math.min(100,Math.log10(1+n)/7*100);
 function metaGridHTML(meta,traffic,online=true,key='local'){
  meta=meta||{};
  const d=meta.days_left;
  const exp=meta.expire_at?`${esc(meta.expire_at)}${d==null?'':d<0?` <b class="exp-bad">已逾期 ${-d} 天</b>`:d===0?' <b class="exp-bad">今天到期</b>':` <b class="${d<=7?'exp-warn':''}">剩 ${d} 天</b>`}`:'未设置';
  const cost=meta.cost>0?`${(+meta.cost).toFixed(2)} ${esc(meta.currency||'CNY')}`:'未设置';
- const traf=traffic?`<span>入站 <b>↓<span data-traf-cum="${key}:rx">${fmtB(traffic.net_rx)}</span> · <span data-traf-rate="${key}:rx">${fmtRate(traffic.net_rx_rate)}</span></b></span>
-  <span>出站 <b>↑<span data-traf-cum="${key}:tx">${fmtB(traffic.net_tx)}</span> · <span data-traf-rate="${key}:tx">${fmtRate(traffic.net_tx_rate)}</span></b></span>`
-  :`<span>入站 <b>${online?'旧版 Agent 无数据，升级后显示':'-'}</b></span><span>出站 <b>-</b></span>`;
- return `<div class="grid"><span>到期 <b>${exp}</b></span>
-  <span>续费周期 <b>${esc(cycleLabel(meta.renew_cycle))}</b></span>
-  <span>费用 <b>${cost}</b></span>
-  <span>到期提醒 <b>${meta.notify_expire===false?'关':'开'}</b></span>
-  ${traf}</div>`}
-function metaFormHTML(key,meta){
+ const quotaGB=+meta.traffic_quota_gb||0, quotaB=quotaGB*1073741824;
+ const mUsed=traffic?(traffic.month_total||0):0;
+ const mPctRaw=quotaB>0?mUsed/quotaB*100:0;
+ const mPct=Math.min(100,mPctRaw);
+ const mPctTxt=mPctRaw>0&&mPctRaw<0.1?mPctRaw.toFixed(2):mPctRaw.toFixed(1);
+ const fmtQuota=n=>{if(n>=1073741824)return (n/1073741824).toFixed(2)+' GB';return fmtB(n)};
+ const sinceD=traffic&&traffic.month_since_at?new Date(traffic.month_since_at*1000):null;
+ const partial=sinceD&&sinceD.getDate()>1;
+ const sinceTxt=sinceD?`${String(sinceD.getMonth()+1).padStart(2,'0')}-${String(sinceD.getDate()).padStart(2,'0')}${traffic.month_since_date_only?'':' '+String(sinceD.getHours()).padStart(2,'0')+':'+String(sinceD.getMinutes()).padStart(2,'0')}`:'';
+ const monthNote=!traffic?'':partial?`仅统计 ${sinceTxt} 接入后的增量，月初至接入前无记录、不含在内；每月 1 日重置`
+  :sinceD?'本月自 1 日起完整统计，每月 1 日重置':'仅统计接入后的增量，接入前流量不含在内；每月 1 日重置';
+ const monthRow=traffic?`<span class="month"><span class="tl">本月总流量${partial?'（接入后）':''}</span><span class="tv"><span data-traf-month="${key}">${fmtB(mUsed)}</span></span> · 入 ↓<span data-traf-monthrx="${key}">${fmtB(traffic.month_rx||0)}</span> · 出 ↑<span data-traf-monthtx="${key}">${fmtB(traffic.month_tx||0)}</span>${quotaB>0?` / 月额度 <b>${fmtB(quotaB)}</b> · 剩余 <b data-traf-remain="${key}" class="${mUsed>=quotaB?'exp-bad':mPct>=90?'exp-warn':''}">${mUsed>=quotaB?'已超额 '+fmtQuota(mUsed-quotaB):fmtQuota(quotaB-mUsed)}</b>（<span data-traf-pct="${key}">${mPctTxt}</span>%）<span class="trafbar ${mUsed>=quotaB?'over':''}"><i data-traf-quotabar="${key}" style="width:${mPct}%"></i></span>`:''}<span class="sub">${monthNote}</span></span>`:'';
+ const traf=traffic?`<span><span class="tl">本月入站 ↓</span><span class="tv"><span data-traf-monthrx2="${key}">${fmtB(traffic.month_rx||0)}</span> · <span data-traf-rate="${key}:rx">${fmtRate(traffic.net_rx_rate)}</span></span><span class="sub">网卡开机累计（非本月） <span data-traf-cum="${key}:rx">${fmtB(traffic.net_rx)}</span></span><span class="trafbar"><i data-traf-bar="${key}:rx" style="width:${trafPct(traffic.net_rx_rate)}%"></i></span></span>
+  <span><span class="tl">本月出站 ↑</span><span class="tv"><span data-traf-monthtx2="${key}">${fmtB(traffic.month_tx||0)}</span> · <span data-traf-rate="${key}:tx">${fmtRate(traffic.net_tx_rate)}</span></span><span class="sub">网卡开机累计（非本月） <span data-traf-cum="${key}:tx">${fmtB(traffic.net_tx)}</span></span><span class="trafbar tx"><i data-traf-bar="${key}:tx" style="width:${trafPct(traffic.net_tx_rate)}%"></i></span></span>`
+  :`<span><span class="tl">本月入站 ↓</span><span class="tv">${online?'旧版 Agent 无数据，升级后显示':'-'}</span></span><span><span class="tl">本月出站 ↑</span><span class="tv">-</span></span>`;
+ return `<div class="grid"><span><span class="tl">到期</span><span class="tv">${exp}</span></span>
+  <span><span class="tl">续费周期</span><span class="tv">${esc(cycleLabel(meta.renew_cycle))}</span></span>
+  <span><span class="tl">费用</span><span class="tv">${cost}</span></span>
+  <span><span class="tl">到期提醒</span><span class="tv">${meta.notify_expire===false?'关':'开'}</span></span>
+  ${traf}${monthRow}</div>`}
+function metaFormHTML(key,meta,name){
  meta=meta||{};
  return `<div class="metaform" id="mf-${key}"><div class="mfgrid">
+  <div style="grid-column:1/-1"><label>节点名称</label><input id="mf-${key}-name" maxlength="40" placeholder="节点名称" value="${esc(name||meta.name||'')}"></div>
   <div><label>到期时间</label><input id="mf-${key}-expire" type="date" value="${esc(meta.expire_at||'')}"></div>
   <div><label>续费周期</label><select id="mf-${key}-cycle">${CYCLES.map(([v,lb])=>`<option value="${v}" ${meta.renew_cycle===v?'selected':''}>${lb}</option>`).join('')}</select></div>
   <div><label>费用</label><input id="mf-${key}-cost" type="number" min="0" step="0.01" placeholder="如 6.90" value="${meta.cost>0?meta.cost:''}"></div>
   <div><label>币种</label><select id="mf-${key}-cur">${CURS.map(c=>`<option value="${c}" ${(meta.currency||'CNY')===c?'selected':''}>${c}</option>`).join('')}</select></div></div>
+  <div style="margin-top:8px"><label>每月流量额度 GB（0=不限，1024=1TB）</label><input id="mf-${key}-quota" type="number" min="0" step="1" placeholder="如 1024" value="${meta.traffic_quota_gb>0?meta.traffic_quota_gb:''}"></div>
   <label class="switch" style="margin-top:8px"><input type="checkbox" id="mf-${key}-notify" ${meta.notify_expire===false?'':'checked'}><span class="sw"></span>临期 TG 提醒（7/3/1 天）</label>
+  ${key==='local'?'':`<label class="switch" style="margin-top:8px"><input type="checkbox" id="mf-${key}-autoupd" ${meta.auto_update===false?'':'checked'}><span class="sw"></span>Agent 自动更新（跟随主节点版本）</label>`}
   <div class="acts" style="border:0"><button class="sm primary" onclick="saveNodeMeta(${jsq(key)})">保存</button>
   <button class="sm" onclick="toggleMetaForm(${jsq(key)})">取消</button></div></div>`}
 function toggleMetaForm(key){$('#mf-'+key)?.classList.toggle('on')}
 async function saveNodeMeta(key){
- const body={expire_at:$('#mf-'+key+'-expire').value,renew_cycle:$('#mf-'+key+'-cycle').value,
-  cost:parseFloat($('#mf-'+key+'-cost').value)||0,currency:$('#mf-'+key+'-cur').value,
-  notify_expire:$('#mf-'+key+'-notify').checked};
+ const body={name:$('#mf-'+key+'-name').value.trim(),expire_at:$('#mf-'+key+'-expire').value,renew_cycle:$('#mf-'+key+'-cycle').value,
+  cost:parseFloat($('#mf-'+key+'-cost').value)||0,currency:$('#mf-'+key+'-cur').value,traffic_quota_gb:parseFloat($('#mf-'+key+'-quota').value)||0,
+  notify_expire:$('#mf-'+key+'-notify').checked,auto_update:$('#mf-'+key+'-autoupd')?$('#mf-'+key+'-autoupd').checked:true};
  const g=gen;
  try{await api('/api/nodes/'+encodeURIComponent(key),{method:'PUT',body:JSON.stringify(body)});
   toast('已保存');if(g===gen&&tab==='agent')loadAgent()}catch(e){toast(e.message,'err')}}
-async function renewNode(key,name){
- if(!await confirmDlg('续费一周期',`节点 <b>${esc(name)}</b> 到期时间按续费周期顺延一周期？`,{confirmText:'续费'}))return;
- const g=gen;
- try{const d=await api('/api/nodes/'+encodeURIComponent(key)+'/renew',{method:'POST'});
-  toast('已续到 '+(d.meta?.expire_at||''));if(g===gen&&tab==='agent')loadAgent()}catch(e){toast(e.message,'err')}}
 let trafTimer=null,trafBusy=false;
 function stopTraf(){if(trafTimer){clearInterval(trafTimer);trafTimer=null}}
 function updTraf(key,t){if(!t)return;
@@ -1078,7 +1313,20 @@ function updTraf(key,t){if(!t)return;
   const cum=document.querySelector(`[data-traf-cum="${key}:${dir}"]`);
   const rate=document.querySelector(`[data-traf-rate="${key}:${dir}"]`);
   if(cum)cum.textContent=fmtB(t['net_'+dir]);
-  if(rate){const v=fmtRate(t['net_'+dir+'_rate']);if(rate.textContent!==v){rate.textContent=v;rate.classList.add('tick');setTimeout(()=>rate.classList.remove('tick'),350)}}}}
+  if(rate){const v=fmtRate(t['net_'+dir+'_rate']);if(rate.textContent!==v){rate.textContent=v;rate.classList.add('tick');setTimeout(()=>rate.classList.remove('tick'),350)}}
+  const bar=document.querySelector(`[data-traf-bar="${key}:${dir}"]`);
+  if(bar)bar.style.width=trafPct(t['net_'+dir+'_rate'])+'%'}
+ for(const dir of ['rx','tx']){
+  const rr=document.querySelector(`[data-row-rate="${key}:${dir}"]`);
+  if(rr)rr.textContent=fmtRate(t['net_'+dir+'_rate']);
+  const rm=document.querySelector(`[data-row-month="${key}:${dir}"]`);
+  if(rm&&t['month_'+dir]!=null)rm.textContent=fmtB(t['month_'+dir])}
+ const mm=document.querySelector(`[data-traf-month="${key}"]`);
+ if(mm&&t.month_total!=null){mm.textContent=fmtB(t.month_total);
+  const mr=document.querySelector(`[data-traf-monthrx="${key}"]`);if(mr)mr.textContent=fmtB(t.month_rx||0);
+  const mt=document.querySelector(`[data-traf-monthtx="${key}"]`);if(mt)mt.textContent=fmtB(t.month_tx||0);
+  const mr2=document.querySelector(`[data-traf-monthrx2="${key}"]`);if(mr2)mr2.textContent=fmtB(t.month_rx||0);
+  const mt2=document.querySelector(`[data-traf-monthtx2="${key}"]`);if(mt2)mt2.textContent=fmtB(t.month_tx||0)}}
 function startTraf(g){stopTraf();
  trafTimer=setInterval(async()=>{
   if(g!==gen||tab!=='agent'||document.hidden||trafBusy){if(tab!=='agent')stopTraf();return}
@@ -1087,72 +1335,353 @@ function startTraf(g){stopTraf();
    if(g!==gen||tab!=='agent')return;
    const cc=document.querySelector('[data-contcount]');
    if(cc)cc.textContent=`${s.running}/${s.containers} 运行`;
-   if(s.net_rx!=null)updTraf('local',{net_rx:s.net_rx,net_tx:s.net_tx,net_rx_rate:s.net_rx_rate,net_tx_rate:s.net_tx_rate});
+   const lt=s.net_rx!=null?{net_rx:s.net_rx,net_tx:s.net_tx,net_rx_rate:s.net_rx_rate,net_tx_rate:s.net_tx_rate,month_rx:s.month_rx,month_tx:s.month_tx,month_total:s.month_total,month_since_at:s.month_since_at,month_since_date_only:s.month_since_date_only}:null;
+   if(lt)updTraf('local',lt);
    for(const n of (nd.nodes||[]))updTraf(n.id,n.traffic);
+   if(window._allNodes){for(const a of window._allNodes){
+     if(a.key==='local'){a.traffic=lt||a.traffic;if(a.status)a.status.cpu_pct=s.cpu_pct}
+     else{const n=(nd.nodes||[]).find(x=>x.id===a.key);if(n){a.traffic=n.traffic;a.online=n.online;
+       const ce=document.querySelector(`[data-node-cpu="${a.key}"]`);
+       if(ce&&n.status)ce.textContent=pctTxt(n.status.cpu_pct)}}}
+    renderNodeOverview()}
   }catch(e){}finally{trafBusy=false}
  },2000)}
+const nodeExpand={};try{Object.assign(nodeExpand,JSON.parse(localStorage.getItem('tesen-node-expand')||'{}'))}catch(e){}
+function toggleNodeFold(key,ev){if(ev)ev.stopPropagation();
+ const card=document.querySelector(`[data-nodecard="${key}"]`);if(!card)return;
+ const open=!card.classList.contains('open');card.classList.toggle('open',open);
+ nodeExpand[key]=open;try{localStorage.setItem('tesen-node-expand',JSON.stringify(nodeExpand))}catch(e){}}
+const flagOf=cc=>{cc=String(cc||'').toUpperCase();if(!/^[A-Z]{2}$/.test(cc))return '🌐';
+ return String.fromCodePoint(...[...cc].map(c=>0x1F1E6+c.charCodeAt(0)-65))};
+const pctOf=(used,total)=>total>0?Math.max(0,Math.min(100,used/total*100)):0;
+const pctTxt=v=>v==null?'0.00%':(+v).toFixed(2)+'%';
+function planBadge(meta){meta=meta||{};
+ if(meta.plan_type==='paid')return `<span class="planbadge paid">付费${meta.cost>0?' · '+(+meta.cost).toFixed(2)+' '+esc(meta.currency||'CNY'):''}</span>`;
+ return '<span class="planbadge free">Free</span>'}
+function nodeRowHTML(key,name,addr,online,meta,traffic,st,extra=''){
+ const cpu=st&&st.cpu_pct!=null?st.cpu_pct:null;
+ const mem=st?pctOf((st.mem_total||0)-(st.mem_available||0),st.mem_total):null;
+ const disk=st?pctOf((st.disk_total||0)-(st.disk_free||0),st.disk_total):null;
+ const exp=meta&&meta.expire_at?`到期 ${meta.expire_at}${meta.days_left==null?'':meta.days_left<0?'（已逾期）':'（剩 '+meta.days_left+' 天）'}`:'未设置到期';
+ return `<div class="nrow" data-noderow="${esc(key)}" data-search="${esc((name+' '+addr).toLowerCase())}">
+  <div class="nrow-main" onclick="toggleNodeFold(${jsq(key)},event)">
+   <div class="nrow-l1"><span class="nflag" title="${esc((meta&&meta.country)||(key==='local'?'CN':''))}">${flagOf((meta&&meta.country)||(key==='local'?'CN':''))}</span>
+   <b class="nrow-name">${esc(name)}</b><span class="nrow-ic" title="${online?'在线':'离线'}">${icon('server',16)}</span>
+   <span class="nrow-ic ${meta&&meta.days_left!=null&&meta.days_left<=7?'warn':''}" title="${esc(exp)}">${icon('clock',15)}</span>
+   <span class="nstat cpu" title="CPU">${icon('cpu',14)}<span data-node-cpu="${esc(key)}">${pctTxt(cpu)}</span></span>
+   <span class="nstat mem" title="内存">${icon('database',14)}${pctTxt(mem)}</span>
+   <span class="nstat disk" title="磁盘">${icon('drive',14)}${pctTxt(disk)}</span>
+   <span class="ndot ${online?'on':''}" title="${online?'在线':'离线'}"></span></div>
+   <div class="nrow-l2"><span class="up">↑ <span data-row-rate="${esc(key)}:tx">${traffic?fmtRate(traffic.net_tx_rate):'0 B/s'}</span></span>
+   <span class="down">↓ <span data-row-rate="${esc(key)}:rx">${traffic?fmtRate(traffic.net_rx_rate):'0 B/s'}</span></span>
+   <span class="cum up">⇪ <span data-row-month="${esc(key)}:tx">${traffic?fmtB(traffic.month_tx||0):'0 B'}</span></span>
+   <span class="cum down">⇩ <span data-row-month="${esc(key)}:rx">${traffic?fmtB(traffic.month_rx||0):'0 B'}</span></span>
+   <span class="nrow-addr">${esc(addr)}</span></div>
+   <div class="nrow-l3">${planBadge(meta)}${extra}</div>
+  </div>
+  <button type="button" class="nrow-more" aria-label="节点操作" onclick="nodeMenu(${jsq(key)},event)">⋮</button></div>`}
+function renderNodeOverview(){
+ const el=$('#node-overview');if(!el)return;
+ const all=window._allNodes||[];const online=all.filter(n=>n.online).length;
+ let up=0,down=0;for(const n of all){if(n.traffic){up+=n.traffic.net_tx_rate||0;down+=n.traffic.net_rx_rate||0}}
+ el.innerHTML=`
+  <div class="ovcard"><span class="ovic blue">${icon('server',20)}</span><span>节点总数</span><b>${all.length}</b></div>
+  <div class="ovcard"><span class="ovic green">${icon('server',20)}</span><span>在线总数</span><b>${online}</b></div>
+  <div class="ovcard"><span class="ovic green">↑</span><b data-ov-up>${fmtRate(up)}</b></div>
+  <div class="ovcard"><span class="ovic blue">↓</span><b data-ov-down>${fmtRate(down)}</b></div>`}
+function filterNodeRows(){const q=($('#nodesearch')?.value||'').trim().toLowerCase();
+ document.querySelectorAll('[data-nodecard]').forEach(card=>{
+  const row=card.querySelector('[data-noderow]');
+  card.style.display=!q||(row&&row.dataset.search.includes(q))?'':'none'})}
+function nodeMenu(key,ev){if(ev)ev.stopPropagation();
+ const n=(window._allNodes||[]).find(x=>x.key===key);if(!n)return;
+ const r=$('#modal-root');r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
+ <div class="sheet" role="dialog" aria-modal="true"><div class="sheet-t">${esc(n.name)}</div>
+ <button class="sheet-item" onclick="closeModal(null);openNodeEdit(${jsq(key)})">${icon('edit',17)}编辑</button>
+ ${key!=='local'?`<button class="sheet-item" onclick="closeModal(null);nodeFiles(${jsq(key)},${jsq(n.name)})">${icon('folder',17)}文件管理</button>`:''}
+ ${key==='local'?`<button class="sheet-item" onclick="closeModal(null);setTab('containers')">${icon('box',17)}管理容器</button>
+ <button class="sheet-item" onclick="closeModal(null);setTab('images')">${icon('disc',17)}镜像管理</button>`
+ :(n.status&&n.status.docker===false?'':`<button class="sheet-item" onclick="closeModal(null);nodeContainers(${jsq(key)},${jsq(n.name)})">${icon('box',17)}远程容器</button>`)}
+ ${n.updateVer?`<button class="sheet-item" onclick="closeModal(null);updateNode(${jsq(key)},${jsq(n.name)},null)">${icon('refresh',17)}更新到 v${esc(n.updateVer)}</button>`:''}
+ ${n.meta&&n.meta.homepage?`<button class="sheet-item" onclick="window.open(${jsq(n.meta.homepage)},'_blank')">${icon('external',17)}管理后台</button>`:''}
+ ${key!=='local'?`<button class="sheet-item danger" onclick="closeModal(null);delNode(${jsq(key)},${jsq(n.name)})">${icon('trash',17)}删除</button>`:''}
+ </div>`;r.classList.add('on')}
+/* ---------- 编辑弹窗：基本信息 / 套餐信息 / 流量统计 ---------- */
+let editKey='',editDays=7;
+function openNodeEdit(key){editKey=key;editDays=7;
+ const n=(window._allNodes||[]).find(x=>x.key===key);if(!n)return;
+ const m=n.meta||{},isLocal=key==='local';
+ const curSym={CNY:'¥',USD:'$',EUR:'€',HKD:'HK$',JPY:'¥',GBP:'£',SGD:'S$',AUD:'A$',CAD:'C$',TWD:'NT$',KRW:'₩'};
+ const r=$('#modal-root');
+ r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
+ <div class="modal editmodal" role="dialog" aria-modal="true">
+  <div class="mt">编辑 Agent<button type="button" class="mx" onclick="closeModal(null)" aria-label="关闭">✕</button></div>
+  <div class="etabs" role="tablist">
+   <button type="button" class="etab on" data-etab="basic" onclick="setEditTab('basic')">${icon('info',15)}基本信息</button>
+   <button type="button" class="etab" data-etab="plan" onclick="setEditTab('plan')">${icon('box',15)}套餐信息</button>
+   <button type="button" class="etab" data-etab="traffic" onclick="setEditTab('traffic')">${icon('chart',15)}流量统计</button></div>
+  <div class="epane on" data-epane="basic">
+   <div class="fld"><label>名称 *</label><input id="em-name" maxlength="40" value="${esc(n.name)}"></div>
+   ${isLocal?'':`<div class="fld"><label>远程地址 *</label><input id="em-addr" value="${esc(n.addrFull||'')}" inputmode="url"></div>`}
+   <div class="fld"><label>管理后台 (homepage)</label><input id="em-homepage" placeholder="https://…" value="${esc(m.homepage||'')}" inputmode="url"></div>
+   ${isLocal?'':`<div class="fld"><label>Token（留空不改）</label><input id="em-token" type="password" placeholder="••••••••" autocomplete="new-password"></div>
+   <div class="fld"><label>Agent ID</label><input value="${esc(key)}" disabled><div class="fhint">节点唯一标识，不可修改</div></div>`}
+   <div class="fld"><label>国家代码（国旗，如 CN / US）</label><input id="em-country" maxlength="2" style="text-transform:uppercase" value="${esc(m.country||'')}" placeholder="CN"></div>
+   <div class="fld"><label>每月流量额度 GB（0=不限，1024=1TB）</label><input id="em-quota" type="number" min="0" step="1" value="${m.traffic_quota_gb>0?m.traffic_quota_gb:''}" placeholder="如 1024"></div>
+   <label class="switch"><input type="checkbox" id="em-notify" ${m.notify_expire===false?'':'checked'}><span class="sw"></span>临期 TG 提醒（7/3/1 天）</label>
+   ${isLocal?'':`<label class="switch"><input type="checkbox" id="em-autoupd" ${m.auto_update===false?'':'checked'}><span class="sw"></span>Agent 自动更新（跟随主节点版本）</label>`}
+  </div>
+  <div class="epane" data-epane="plan">
+   <div class="plan-note" id="em-plannote">${icon('info',16)}<span>免费类型的 Agent 可以设置套餐信息，但费用强制为 0 且不可更改</span></div>
+   <div class="fld"><label>Agent 类型</label><select id="em-plantype" onchange="syncPlanType()">
+    <option value="free" ${m.plan_type!=='paid'?'selected':''}>免费</option>
+    <option value="paid" ${m.plan_type==='paid'?'selected':''}>付费</option></select></div>
+   <div class="fld"><label>价格</label><div class="pricewrap"><span id="em-cursym">${curSym[m.currency||'CNY']||''}</span>
+    <input id="em-cost" type="number" min="0" step="0.01" value="${m.cost>0?m.cost:0}"></div></div>
+   <div class="fld"><label>货币单位</label><select id="em-cur" onchange="syncPlanType()">
+    ${CURS.map(c=>`<option value="${c}" ${(m.currency||'CNY')===c?'selected':''}>${c} (${curSym[c]||c})</option>`).join('')}</select></div>
+   <div class="fld"><label>账单周期（天）</label><input id="em-billing" type="number" min="0" step="1" value="${m.billing_days||''}" placeholder="30">
+    <div class="fhint">账单周期，默认 30 天，例如：30（月度）、90（季度）、365（年度）</div></div>
+   <div class="fld"><label>过期时间</label><input id="em-expire" type="date" value="${esc(m.expire_at||'')}"></div>
+  </div>
+  <div class="epane" data-epane="traffic">
+   <div class="seg" style="margin-bottom:12px">
+    ${[7,15,30].map(d=>`<button type="button" data-edays="${d}" class="${d===7?'on':''}" onclick="setEditDays(${d})">${d===30?'1个月':d+'天'}</button>`).join('')}</div>
+   <div id="em-chart"><div class="meta">加载中…</div></div>
+  </div>
+  <div class="macts"><button onclick="closeModal(null)">取消</button>
+  <button class="primary" onclick="saveNodeEdit(this)">保存</button></div>
+ </div>`;r.classList.add('on');syncPlanType()}
+function setEditTab(t){document.querySelectorAll('.etab').forEach(b=>b.classList.toggle('on',b.dataset.etab===t));
+ document.querySelectorAll('.epane').forEach(p=>p.classList.toggle('on',p.dataset.epane===t));
+ if(t==='traffic')loadEditTraffic()}
+function syncPlanType(){const free=$('#em-plantype')?.value!=='paid';
+ const cost=$('#em-cost'),cur=$('#em-cur'),note=$('#em-plannote');
+ if(cost){cost.disabled=free;if(free)cost.value=0}
+ if(cur)cur.disabled=free;
+ if(note)note.style.display=free?'flex':'none';
+ const sym={CNY:'¥',USD:'$',EUR:'€',HKD:'HK$',JPY:'¥',GBP:'£',SGD:'S$',AUD:'A$',CAD:'C$',TWD:'NT$',KRW:'₩'};
+ const s=$('#em-cursym');if(s&&cur)s.textContent=sym[cur.value]||''}
+function setEditDays(d){editDays=d;
+ document.querySelectorAll('[data-edays]').forEach(b=>b.classList.toggle('on',+b.dataset.edays===d));
+ loadEditTraffic()}
+async function loadEditTraffic(){const el=$('#em-chart');if(!el)return;
+ try{const d=await api('/api/nodes/'+encodeURIComponent(editKey)+'/traffic?days='+editDays);
+  el.innerHTML=trafficChartHTML(d)}catch(e){el.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
+function trafficChartHTML(d){const s=d.series||[];
+ const W=340,H=190,P={l:44,r:8,t:14,b:26};
+ const max=Math.max(1,...s.map(x=>Math.max(x.rx,x.tx)));
+ const iw=W-P.l-P.r,ih=H-P.t-P.b;
+ const X=i=>P.l+(s.length<=1?iw/2:i/(s.length-1)*iw),Y=v=>P.t+ih-(v/max)*ih;
+ const line=k=>s.map((x,i)=>`${i?'L':'M'}${X(i).toFixed(1)},${Y(x[k]).toFixed(1)}`).join(' ');
+ const dots=(k,c)=>s.map((x,i)=>`<circle cx="${X(i)}" cy="${Y(x[k])}" r="3" fill="var(--card)" stroke="${c}" stroke-width="2"><title>${x.date.slice(5)} ${k==='tx'?'上传':'下载'} ${fmtB(x[k])}</title></circle>`).join('');
+ let grid='';for(let i=0;i<=4;i++){const v=max*i/4,y=Y(v);
+  grid+=`<line x1="${P.l}" y1="${y}" x2="${W-P.r}" y2="${y}" stroke="var(--line)"/><text x="${P.l-5}" y="${y+3}" text-anchor="end" class="chaxis">${fmtB(v)}</text>`}
+ const step=s.length>15?5:s.length>7?2:1;
+ const labels=s.map((x,i)=>i%step===0||i===s.length-1?`<text x="${X(i)}" y="${H-6}" text-anchor="${i===s.length-1?'end':i===0?'start':'middle'}" class="chaxis">${x.date.slice(5).replace('-','/')}</text>`:'').join('');
+ return `<div class="chlegend"><span><i class="lg up"></i>上传流量</span><span><i class="lg down"></i>下载流量</span></div>
+ <svg viewBox="0 0 ${W} ${H}" class="tchart" role="img" aria-label="流量统计折线图">${grid}
+ <path d="${line('tx')}" fill="none" stroke="#22c55e" stroke-width="2.2"/>${dots('tx','#22c55e')}
+ <path d="${line('rx')}" fill="none" stroke="#3b82f6" stroke-width="2.2"/>${dots('rx','#3b82f6')}${labels}</svg>
+ <div class="chtotal">总流量：${fmtB(d.total||0)}<br><span>（上传：${fmtB(d.total_tx||0)} | 下载：${fmtB(d.total_rx||0)}）</span></div>`}
+async function saveNodeEdit(btn){const key=editKey,g=gen;
+ const body={name:$('#em-name').value.trim(),homepage:$('#em-homepage').value.trim(),
+  country:$('#em-country').value.trim().toUpperCase(),
+  traffic_quota_gb:parseFloat($('#em-quota').value)||0,
+  notify_expire:$('#em-notify').checked,
+  auto_update:$('#em-autoupd')?$('#em-autoupd').checked:true,
+  plan_type:$('#em-plantype').value,
+  cost:$('#em-plantype').value==='paid'?(parseFloat($('#em-cost').value)||0):0,
+  currency:$('#em-cur').value,billing_days:parseInt($('#em-billing').value)||0,
+  expire_at:$('#em-expire').value,renew_cycle:''};
+ if(key!=='local'){body.addr=$('#em-addr').value.trim();body.token=$('#em-token').value.trim()}
+ if(!body.name)return toast('名称必填','err');
+ if(btn){btn.disabled=true;btn.textContent='保存中…'}
+ try{await api('/api/nodes/'+encodeURIComponent(key),{method:'PUT',body:JSON.stringify(body)});
+  closeModal(null);toast('已保存');if(g===gen&&tab==='agent')loadAgent()}
+ catch(e){toast(e.message,'err');if(btn&&btn.isConnected){btn.disabled=false;btn.textContent='保存'}}}
+/* ---------- 安装命令选择 ---------- */
+const INSTALL_MODES={
+ 'bin':['一键安装（常规源）','二进制安装','免 Docker，装为 systemd 服务；有 Docker 自动启用容器管理。'],
+ 'bin-cn':['一键安装（国内源）','二进制安装','免 Docker；顺带装 Docker 时走阿里云镜像源。'],
+ 'docker':['Docker 安装（常规源）','Docker 安装','目标机已有 tesen 镜像时使用，容器方式运行 Agent。'],
+ 'docker-cn':['Docker 安装（国内源）','Docker 安装','无 Docker 时先用阿里云镜像源安装 Docker，再容器运行。'],
+ 'mac':['Mac 二进制（常规源）','Mac 安装','Mac 上装为 launchd 服务（需 sudo）。'],
+ 'mac-cn':['Mac 二进制（国内源）','Mac 安装','Mac 上装为 launchd 服务（需 sudo）。'],
+ 'mac-docker':['Mac Docker（常规源）','Mac 安装','Mac Docker Desktop 容器方式运行 Agent。'],
+ 'mac-docker-cn':['Mac Docker（国内源）','Mac 安装','Mac Docker Desktop 容器方式运行 Agent。']};
+function openInstallSheet(){const groups={};
+ for(const [k,v] of Object.entries(INSTALL_MODES)){(groups[v[1]]=groups[v[1]]||[]).push([k,v[0]])}
+ const r=$('#modal-root');
+ r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
+ <div class="sheet" role="dialog" aria-modal="true"><div class="sheet-t">选择安装命令</div>
+ ${Object.entries(groups).map(([g,items])=>`<div class="sheet-g">${esc(g)}</div>`+
+  items.map(([k,lb])=>`<button class="sheet-item ${installMode===k?'on':''}" onclick="setInstallMode(${jsq(k)});closeModal(null)">
+   ${icon(k.includes('docker')?'box':k.startsWith('mac')?'globe':'download',17)}${esc(lb)}${installMode===k?'<span class="sheet-check">✓</span>':''}</button>`).join('')).join('')}
+ </div>`;r.classList.add('on')}
 async function loadAgent(){const g=++gen;stopTraf();const m=$('#main');m.innerHTML=skel(3);
  try{const [s,d]=await Promise.all([api('/api/system'),api('/api/containers')]);
   if(g!==gen)return;sys=s;containers=d.containers;contData=d;cpuLine(d);
-  m.innerHTML=pageHead('server','Agent 节点','本机与远程 Docker 节点')
-  +`<div class="card ccard nodecard st-running"><div class="chead">${avatarHTML('本机')}<div class="cmain">
-   <div class="cname">本机节点（FNAS）</div><div class="cimg">Docker ${esc(s.docker_version||'-')} · ${esc(s.os||'-')}</div></div>
-   <span class="badge running"><span class="dot on"></span>在线</span></div>
-   <div class="grid"><span>容器 <b data-contcount>${s.running}/${s.containers} 运行</b></span>
-   <span>镜像 <b>${s.images}</b></span>
-   <span>CPU <b>${s.ncpu} 核 · 上限合计 ${d.cpu_limit_pct.toFixed(1)}%</b></span>
-   <span>负载 <b>${esc(s.loadavg||'-')}</b></span>
-   <span>内存可用 <b>${fmtB(s.mem_available)} / ${fmtB(s.mem_total)}</b></span>
-   <span>磁盘可用 <b>${fmtB(s.disk_free)} / ${fmtB(s.disk_total)}</b></span></div>
-   ${metaGridHTML(s.local_meta,s.net_rx!=null?{net_rx:s.net_rx,net_tx:s.net_tx,net_rx_rate:s.net_rx_rate,net_tx_rate:s.net_tx_rate}:null,true,'local')}
+  const lname=(s.local_meta&&s.local_meta.name)||'本机节点（FNAS）';
+  const ltraffic=s.net_rx!=null?{net_rx:s.net_rx,net_tx:s.net_tx,net_rx_rate:s.net_rx_rate,net_tx_rate:s.net_tx_rate,month_rx:s.month_rx,month_tx:s.month_tx,month_total:s.month_total,month_since_at:s.month_since_at,month_since_date_only:s.month_since_date_only}:null;
+  const lst={cpu_pct:s.cpu_pct,mem_total:s.mem_total,mem_available:s.mem_available,disk_total:s.disk_total,disk_free:s.disk_free,ncpu:s.ncpu,loadavg:s.loadavg};
+  window._allNodes=[{key:'local',name:lname,addr:'本机主节点',addrFull:'',online:true,meta:s.local_meta||{},traffic:ltraffic,status:lst}];
+  m.innerHTML=pageHead('server','Agent','本机与远程节点',
+   `<button onclick="document.querySelector('#nodesearch')?.focus()" aria-label="搜索">${icon('search',16)}</button>
+    <button onclick="toggleAddNode(true);document.querySelector('#addnode-card')?.scrollIntoView({behavior:'smooth'})" aria-label="添加节点">${icon('plus',16)}</button>`)
+  +`<div class="ovgrid" id="node-overview"></div>
+   <div class="nodesearch">${icon('search',17)}<input id="nodesearch" placeholder="搜索 Agent 名称或地址" oninput="filterNodeRows()" autocomplete="off"></div>
+   <div class="card ccard nodecard st-running ${nodeExpand.local?'open':''}" data-nodecard="local">
+   ${nodeRowHTML('local',lname,'主节点 · v'+(s.version||''),true,s.local_meta,ltraffic,lst)}
+   <div class="nodebody">
+   <div class="nodechips"><span class="nchip acc"><span class="nl">节点</span><b>本机主节点</b></span><span class="nchip"><span class="nl">DOCKER</span><b>${esc(s.docker_version||'-')}</b></span><span class="nchip"><span class="nl">系统</span><b>${esc(s.os||'-')}</b></span><span class="nchip"><span class="nl">TESEN</span><b>v${esc(s.version||'')}</b></span></div>
+   <div class="grid"><span><span class="tl">容器</span><span class="tv" data-contcount>${s.running}/${s.containers} 运行</span></span>
+   <span><span class="tl">镜像</span><span class="tv">${s.images}</span></span>
+   <span><span class="tl">CPU</span><span class="tv">${s.ncpu} 核 · 上限合计 ${d.cpu_limit_pct.toFixed(1)}%</span></span>
+   <span><span class="tl">负载</span><span class="tv">${esc(s.loadavg||'-')}</span></span>
+   <span><span class="tl">内存可用</span><span class="tv">${fmtB(s.mem_available)} / ${fmtB(s.mem_total)}</span></span>
+   <span><span class="tl">磁盘可用</span><span class="tv">${fmtB(s.disk_free)} / ${fmtB(s.disk_total)}</span></span></div>
+   ${metaGridHTML(s.local_meta,ltraffic,true,'local')}
    <div class="acts"><button class="sm" onclick="setTab('containers')">${icon('box',14)}管理容器</button>
    <button class="sm" onclick="setTab('images')">${icon('disc',14)}镜像管理</button>
-   <button class="sm" onclick="toggleMetaForm('local')">${icon('info',14)}编辑到期/费用</button>
-   ${s.local_meta?.expire_at&&s.local_meta?.renew_cycle&&s.local_meta.renew_cycle!=='once'?`<button class="sm" onclick="renewNode('local','本机节点')">${icon('refresh',14)}续费一周期</button>`:''}</div>
-   ${metaFormHTML('local',s.local_meta)}</div>
+   <button class="sm" onclick="openNodeEdit('local')">${icon('edit',14)}编辑</button></div>
+   </div></div>
    <div id="nodelist">${skel(1)}</div>
-   <div class="card"><b>添加远程节点</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button>
-   <div class="meta info-body">目标机先跑 Tesen Agent（同二进制轻量模式）：把 tesen 镜像传到目标机后执行<br>
-   <code id="agentcmd">docker run -d --name tesen-agent --restart unless-stopped -p 8420:8420 -e AGENT_MODE=1 -e AGENT_TOKEN=<span id="agenttoken-cmd"></span> -e SELF_NAME=tesen-agent -v /var/run/docker.sock:/var/run/docker.sock tesen:${esc(s.version||'')}</code>
-   <br>Agent 只开 Bearer 令牌鉴权的节点接口，无管理员密码面；令牌在本机加密存储。建议只在内网/VPN 暴露 8420。<div class="acts" style="border:0"><button class="sm" onclick="genAgentToken()">${icon('refresh',14)}重新生成令牌</button><button class="sm" onclick="copyAgentCmd()">${icon('copy',14)}复制命令</button></div></div>
-   <input id="ndname" placeholder="节点名称（如 Jio）">
-   <input id="ndaddr" placeholder="地址 http://主机:8420">
-   <input id="ndtoken" type="password" placeholder="Agent 令牌（与 AGENT_TOKEN 一致）" autocomplete="off">
+   <div class="card" id="addnode-card"><button type="button" class="addnode-head" id="addnode-head" onclick="toggleAddNode()" aria-expanded="false"><b>添加远程节点</b><span class="chev" id="addnode-chev">›</span></button><div class="addnode-body" id="addnode-body">
+   <div class="steps">
+   <div class="step"><span class="stepnum">1</span><div class="stept">选择安装方式<button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div>
+   <div class="meta info-body" style="margin:0 0 10px">Agent 只开令牌鉴权的节点接口，无管理员密码面；令牌在本机加密存储。建议只在内网/VPN 暴露 8420，云安全组需放行 TCP 8420。</div>
+   <button type="button" class="installpick" onclick="openInstallSheet()"><span id="installmode-label">一键安装（常规源）</span><span class="chev">›</span></button>
+   <div class="stepd" id="installmode-desc" style="margin:9px 0 0">免 Docker，装为 systemd 服务；有 Docker 自动启用容器管理。</div>
+   <div class="dockeropt" id="dockeropt"><div><div class="dt">顺带安装 Docker</div><div class="dd">目标机没装 Docker 时一并装好</div></div>
+   <label class="switch"><input type="checkbox" id="withdocker" onchange="renderAgentCmds()"><span class="sw"></span></label></div></div>
+   <div class="step"><span class="stepnum">2</span><div class="stept">在目标机 root 执行</div>
+   <div class="stepd">复制命令到目标机终端运行，装好会自动回填下方表单。</div>
+   <div class="cmdbox"><div class="cmdhead"><span class="cdot" style="background:#fb7185"></span><span class="cdot" style="background:#f2a93b"></span><span class="cdot" style="background:#4ade80"></span><span class="clb">TERMINAL</span></div>
+   <code id="agentcmd-show"></code>
+   <div class="cmdacts"><button type="button" id="cmdcopybtn" onclick="copyAgentCmd()">${icon('copy',14)}复制命令</button>
+   <button type="button" onclick="toggleTokenShow(this)">${icon('eye',14)}显示令牌</button>
+   <button type="button" onclick="genAgentToken(true);toast('已重新生成：旧安装命令失效，需在目标机用新命令重跑安装','warn')">${icon('refresh',14)}重新生成</button></div></div>
+   <div class="tokrow"><span class="tlb2">令牌</span><code id="tokshow">••••••••</code><span class="meta" style="margin:0">默认打码，复制的命令含完整令牌</span></div></div>
+   <div class="step"><span class="stepnum">3</span><div class="stept">确认并添加</div>
+   <div class="stepd">装好后名称、地址、令牌会自动填好，核对后点添加。</div>
+   <div id="ndpending" class="pendbox"></div>
+   <div class="addform">
+   <div class="fld"><label for="ndname">节点名称</label><input id="ndname" placeholder="如 Jio" autocomplete="off"></div>
+   <div class="fld"><label for="ndaddr">节点地址</label><input id="ndaddr" placeholder="http://主机:8420" autocomplete="off" inputmode="url"></div>
+   <div class="fld"><label for="ndtoken">Agent 令牌</label><input id="ndtoken" type="password" placeholder="装好后自动填，或粘贴令牌" autocomplete="new-password" name="ndtoken-noautofill" data-lpignore="true" oninput="setAgentToken(this.value.trim(),true)"></div>
    <div class="metaform on" style="border:0;padding-top:2px"><div class="mfgrid">
+   <div><label>套餐类型</label><select id="ndplantype"><option value="free">免费</option><option value="paid">付费</option></select></div>
+   <div><label>国家代码（国旗）</label><input id="ndcountry" maxlength="2" placeholder="如 US" style="text-transform:uppercase"></div>
    <div><label>到期时间（可选）</label><input id="ndexpire" type="date"></div>
-   <div><label>续费周期</label><select id="ndcycle">${CYCLES.map(([v,lb])=>`<option value="${v}">${lb}</option>`).join('')}</select></div>
+   <div><label>账单周期（天）</label><input id="ndbilling" type="number" min="0" step="1" placeholder="30"></div>
    <div><label>费用</label><input id="ndcost" type="number" min="0" step="0.01" placeholder="如 6.90"></div>
    <div><label>币种</label><select id="ndcur">${CURS.map(c=>`<option value="${c}">${c}</option>`).join('')}</select></div></div>
-   <label class="switch" style="margin-top:8px"><input type="checkbox" id="ndnotify" checked><span class="sw"></span>临期 TG 提醒（7/3/1 天）</label></div>
-   <div class="acts"><button class="primary" onclick="addNode()">${icon('plus',15)}添加并验证</button></div></div>`;
-  genAgentToken();loadNodes(g);startTraf(g);
+   <div style="margin-top:8px"><label>每月流量额度 GB（0=不限，1024=1TB）</label><input id="ndquota" type="number" min="0" step="1" placeholder="如 1024"></div>
+   <label class="switch" style="margin-top:8px"><input type="checkbox" id="ndnotify" checked><span class="sw"></span>临期 TG 提醒（7/3/1 天）</label>
+   <label class="switch" style="margin-top:8px"><input type="checkbox" id="ndautoupd" checked><span class="sw"></span>Agent 自动更新（跟随主节点版本）</label></div>
+   <div id="ndresult" class="meta"></div><div class="acts"><button id="ndaddbtn" class="primary" onclick="addNode(this)">${icon('plus',15)}添加并验证</button></div></div></div>
+   </div></div></div>`;
+  window._agentBase=/^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)?location.protocol+'//nas.899215.xyz'+(location.port?':'+location.port:''):location.origin;window._agentVer=s.version||'';
+  installMode='bin';genAgentToken();renderNodeOverview();loadNodes(g);startTraf(g);pollPending(g);
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
-function genAgentToken(){const a=new Uint8Array(32);crypto.getRandomValues(a);const t=[...a].map(x=>x.toString(16).padStart(2,'0')).join('');const c=$('#agenttoken-cmd');if(c)c.textContent=t;const i=$('#ndtoken');if(i)i.value=t}
-async function copyAgentCmd(){const c=$('#agentcmd');if(!c)return;try{await navigator.clipboard.writeText(c.textContent.trim());toast('命令已复制')}catch(e){const ta=document.createElement('textarea');ta.value=c.textContent.trim();document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove();toast('命令已复制')}}
+
+
+function toggleAddNode(force){const b=$('#addnode-body'),h=$('#addnode-head'),c=$('#addnode-chev');if(!b)return;const on=force!=null?force:!b.classList.contains('on');b.classList.toggle('on',on);if(h)h.setAttribute('aria-expanded',on);if(c)c.style.transform=on?'rotate(90deg)':''}
+let pendingFilled='';
+async function pollPending(g){for(let i=0;i<40;i++){if(g!==gen||tab!=='agent')return;
+ try{const d=await api('/api/nodes/pending');const p=d.pending;
+  if(p&&p.addr&&pendingFilled!==p.addr+p.ts){pendingFilled=p.addr+p.ts;
+   const a=$('#ndaddr'),n=$('#ndname'),t=$('#ndtoken'),b=$('#ndpending');
+   if(a)a.value=p.addr;if(n&&!n.value)n.value=p.name||'';if(t&&p.token)t.value=p.token;
+   if(p.token)setAgentToken(p.token);
+   toggleAddNode(true);if(b){b.className='pendbox on';b.innerHTML='已检测到新节点 <b>'+esc(p.addr)+'</b>，地址/名称/令牌（'+(p.token?p.token.length:0)+' 位）已自动填好，点「添加并验证」即可。'}
+   toast('新节点地址已自动填好');return}
+ }catch(e){}
+ await new Promise(r=>setTimeout(r,3000))}}
+let agentToken='',installMode='bin',tokenShown=false;
+function agentCmdText(){const base=window._agentBase||location.origin;
+ const dockerRun=`docker run -d --name tesen-agent --restart unless-stopped -p 8420:8420 -e AGENT_MODE=1 -e AGENT_TOKEN=${agentToken} -e SELF_NAME=tesen-agent -v /var/run/docker.sock:/var/run/docker.sock tesen:${window._agentVer||''}`;
+ if(installMode==='docker')return dockerRun;
+ if(installMode==='docker-cn')return `command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun && systemctl enable --now docker); ${dockerRun}`;
+ if(installMode==='mac-docker'||installMode==='mac-docker-cn')return dockerRun;
+ const wd=$('#withdocker');
+ const arg=wd&&wd.checked?(installMode.endsWith('-cn')?' docker-cn':' docker'):'';
+ const pre=installMode.startsWith('mac')?'sudo ':'';
+ return `curl -fsSL ${base}/agent-bin/install.sh | ${pre}sh -s -- ${agentToken}${arg}`}
+function renderAgentCmds(){const el=$('#agentcmd-show');if(!el)return;
+ const cmd=agentCmdText(),masked=agentToken?cmd.split(agentToken).join('••••••••••••'):cmd;
+ el.innerHTML=esc(tokenShown?cmd:masked).replace(tokenShown&&agentToken?esc(agentToken):'••••••••••••','<span class="tok">'+(tokenShown?esc(agentToken):'••••••••••••')+'</span>');
+ const ts=$('#tokshow');if(ts)ts.textContent=agentToken?(tokenShown?agentToken:agentToken.slice(0,4)+'••••••••'+agentToken.slice(-4)+'（'+agentToken.length+' 位）'):'—'}
+function setAgentToken(t,fromInput){agentToken=t||'';renderAgentCmds()}
+function setInstallMode(m){installMode=m;
+ const meta=INSTALL_MODES[m]||INSTALL_MODES.bin;
+ const lb=$('#installmode-label'),desc=$('#installmode-desc'),o=$('#dockeropt');
+ if(lb)lb.textContent=meta[0];
+ if(desc)desc.textContent=meta[2];
+ if(o)o.style.display=(m==='bin'||m==='bin-cn')?'flex':'none';
+ renderAgentCmds()}
+function toggleTokenShow(btn){tokenShown=!tokenShown;renderAgentCmds();
+ if(btn)btn.innerHTML=icon(tokenShown?'eyeoff':'eye',14)+(tokenShown?'隐藏令牌':'显示令牌')}
+function genAgentToken(force){const cur=$('#ndtoken');
+ if(!force&&cur&&cur.value){setAgentToken(cur.value.trim());return}
+ if(force&&cur)cur.value='';
+ const a=new Uint8Array(32);crypto.getRandomValues(a);
+ setAgentToken([...a].map(x=>x.toString(16).padStart(2,'0')).join(''))}
+async function copyAgentCmd(){const text=agentCmdText(),btn=$('#cmdcopybtn');
+ try{await navigator.clipboard.writeText(text)}catch(e){const ta=document.createElement('textarea');
+  ta.value=text;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove()}
+ toast('命令已复制（含完整令牌）');
+ if(btn){btn.classList.add('copied');btn.innerHTML=icon('check',14)+'已复制';
+  setTimeout(()=>{if(btn.isConnected){btn.classList.remove('copied');btn.innerHTML=icon('copy',14)+'复制命令'}},1600)}}
+function verNewer(a,b){const pa=String(a||'').split('.'),pb=String(b||'').split('.');
+ for(let i=0;i<3;i++){const x=parseInt(pa[i])||0,y=parseInt(pb[i])||0;if(x!==y)return x>y}return false}
+async function updateNode(id,name,btn){const g=gen;
+ if(btn){btn.disabled=true;btn.textContent='更新中…'}
+ try{await api('/api/nodes/'+encodeURIComponent(id)+'/update',{method:'POST'});
+  toast(name+' 更新已推送，Agent 重启中');
+  setTimeout(()=>{if(g===gen&&tab==='agent')loadAgent()},6000);
+ }catch(e){toast(e.message,'err');if(btn&&btn.isConnected){btn.disabled=false;btn.innerHTML=icon('refresh',14)+'更新'}}}
 async function loadNodes(g){try{const nd=await api('/api/nodes');
   if(g!==gen)return;const el=$('#nodelist');if(!el)return;
   const nodes=nd.nodes||[];
-  el.innerHTML=nodes.map(n=>`<div class="card ccard nodecard ${n.online?'st-running':'st-exited'}">
-   <div class="chead">${avatarHTML(n.name)}<div class="cmain">
-   <div class="cname">${esc(n.name)}</div>
-   <div class="cimg">${esc(n.addr)}${n.status?` · ${esc(n.status.hostname||'')} · Docker ${esc(n.status.docker_version||'')} · 容器 ${n.status.running}/${n.status.containers} 运行 · ${n.status.ncpu} 核 · Agent v${esc(n.status.version||'')}`:''}${n.error?' · '+esc(n.error):''}</div></div>
-   <span class="badge ${n.online?'running':'exited'}"><span class="dot ${n.online?'on':''}"></span>${n.online?'在线':'离线'}</span></div>
+  const local=(window._allNodes||[])[0];
+  window._allNodes=[local,...nodes.map(n=>({key:n.id,name:n.name,addr:n.addr.replace(/^https?:\/\//,''),
+   addrFull:n.addr,online:n.online,meta:n.meta||{},traffic:n.traffic,status:n.status,
+   updateVer:n.online&&n.status&&verNewer(nd.version,n.status.version)?nd.version:''}))].filter(Boolean);
+  renderNodeOverview();
+  el.innerHTML=nodes.map(n=>`<div class="card ccard nodecard ${n.online?'st-running':'st-exited'} ${nodeExpand[n.id]?'open':''}" data-nodecard="${esc(n.id)}">
+   ${nodeRowHTML(n.id,n.name,n.addr.replace(/^https?:\/\//,'')+(n.status&&n.status.version?' · v'+n.status.version:'')+(n.error?' · '+n.error:''),n.online,n.meta,n.traffic,n.status)}
+   <div class="nodebody">
+   ${n.status?`<div class="nodechips"><span class="nchip"><span class="nl">CPU</span><b>${n.status.ncpu} 核</b></span><span class="nchip"><span class="nl">负载</span><b>${esc(n.status.loadavg||'-')}</b></span><span class="nchip"><span class="nl">内存可用</span><b>${fmtB(n.status.mem_available)} / ${fmtB(n.status.mem_total)}</b></span><span class="nchip"><span class="nl">磁盘可用</span><b>${fmtB(n.status.disk_free)} / ${fmtB(n.status.disk_total)}</b></span>${n.status.docker===false?'':`<span class="nchip acc"><span class="nl">DOCKER</span><b>${esc(n.status.docker_version||'-')}</b></span><span class="nchip"><span class="nl">容器</span><b>${n.status.running}/${n.status.containers} 运行</b></span>`}</div>`:''}
    ${metaGridHTML(n.meta,n.traffic,n.online,n.id)}
-   <div class="acts"><button class="sm" onclick="nodeContainers(${jsq(n.id)},${jsq(n.name)})">${icon('box',14)}远程容器</button>
-   <button class="sm" onclick="toggleMetaForm(${jsq(n.id)})">${icon('info',14)}编辑到期/费用</button>
-   ${n.meta?.expire_at&&n.meta?.renew_cycle&&n.meta.renew_cycle!=='once'?`<button class="sm" onclick="renewNode(${jsq(n.id)},${jsq(n.name)})">${icon('refresh',14)}续费一周期</button>`:''}
-   <button class="sm danger" onclick="delNode(${jsq(n.id)},${jsq(n.name)})">${icon('trash',14)}删除节点</button></div>
-   ${metaFormHTML(n.id,n.meta)}</div>`).join('')
+   <div class="acts">${n.status&&n.status.docker===false?'':`<button class="sm" onclick="nodeContainers(${jsq(n.id)},${jsq(n.name)})">${icon('box',14)}远程容器</button>`}
+   <button class="sm filebtn" onclick="nodeFiles(${jsq(n.id)},${jsq(n.name)})">${icon('folder',14)}文件管理</button>
+   ${n.online&&n.status&&verNewer(nd.version,n.status.version)?`<button class="sm primary" onclick="updateNode(${jsq(n.id)},${jsq(n.name)},this)">${icon('refresh',14)}更新到 v${esc(nd.version)}</button>`:''}
+   <button class="sm" onclick="openNodeEdit(${jsq(n.id)})">${icon('edit',14)}编辑</button>
+   <button class="sm danger" onclick="delNode(${jsq(n.id)},${jsq(n.name)})">${icon('trash',14)}删除</button></div>
+   </div></div>`).join('')
    ||emptyHTML('server','暂无远程节点，在下方添加');
+  filterNodeRows();
  }catch(e){if(g!==gen)return;const el=$('#nodelist');
   if(el)el.innerHTML='<div class="errbox">节点列表读取失败：'+esc(e.message)+'</div>'}}
-async function addNode(){const g=gen;
+async function addNode(btn){const g=gen;const res=$('#ndresult');
+ const name=$('#ndname').value.trim(),addr=$('#ndaddr').value.trim(),token=$('#ndtoken').value.trim()||agentToken;
+ const fail=m=>{if(res)res.innerHTML='<span style="color:var(--bad)">'+esc(m)+'</span>';toast(m,'err')};
+ if(!addr||!/^https?:\/\//.test(addr))return fail('请先填节点地址（http://IP:8420）');
+ if(!token)return fail('请先填 Agent 令牌');
+ if(btn){btn.disabled=true;btn.dataset.old=btn.innerHTML;btn.textContent='验证中…'}
+ if(res)res.textContent='正在连接节点验证…';
  try{await api('/api/nodes',{method:'POST',body:JSON.stringify(
-  {name:$('#ndname').value,addr:$('#ndaddr').value,token:$('#ndtoken').value,
-   expire_at:$('#ndexpire').value,renew_cycle:$('#ndcycle').value,
-   cost:parseFloat($('#ndcost').value)||0,currency:$('#ndcur').value,
-   notify_expire:$('#ndnotify').checked})});
-  toast('节点已添加');if(g===gen&&tab==='agent')loadAgent()}catch(e){toast(e.message,'err')}}
+  {name:name||addr.replace(/^https?:\/\//,'').split(':')[0],addr,token,
+   expire_at:$('#ndexpire').value,plan_type:$('#ndplantype').value,
+   billing_days:parseInt($('#ndbilling').value)||0,country:$('#ndcountry').value.trim().toUpperCase(),
+   cost:parseFloat($('#ndcost').value)||0,currency:$('#ndcur').value,traffic_quota_gb:parseFloat($('#ndquota').value)||0,
+   notify_expire:$('#ndnotify').checked,auto_update:$('#ndautoupd').checked})});
+  toast('节点已添加');if(res)res.innerHTML='<span style="color:var(--ok)">添加成功</span>';
+  api('/api/nodes/pending',{method:'DELETE'}).catch(()=>{});pendingFilled='';
+  if(g===gen&&tab==='agent')loadAgent()}catch(e){fail('添加失败：'+e.message)}
+ finally{if(btn&&btn.isConnected){btn.disabled=false;btn.innerHTML=btn.dataset.old||btn.innerHTML}}}
 async function delNode(id,name){
  if(!await confirmDlg('删除节点','删除节点 <b>'+esc(name)+'</b>？（不影响远程机器）',{danger:true,confirmText:'删除'}))return;
  const g=gen;
@@ -1191,6 +1720,73 @@ async function nodeAct(nid,cid,action,cname,nname,self){
   toast(cname+' 已操作');
   if(g===gen)setTimeout(()=>{if(g===gen)nodeContainers(nid,nname)},800)}
  catch(e){toast(e.message,'err')}}
+
+/* ---------- 远程节点文件管理 ---------- */
+let nfState={id:'',name:'',path:''};
+function nfCrumbs(path){const parts=path.split('/').filter(Boolean);let acc='';
+ let h=`<button onclick="nodeFiles(nfState.id,nfState.name,'/')">/</button>`;
+ parts.forEach((seg,i)=>{acc+='/'+seg;const last=i===parts.length-1;
+  h+=`<span class="sep">›</span><button class="${last?'cur':''}" onclick="nodeFiles(nfState.id,nfState.name,${jsq(acc)})">${esc(seg)}</button>`});
+ return h}
+async function nodeFiles(id,name,path){const g=++gen;stopLog();stopTraf();
+ nfState={id,name,path:path||''};
+ const head=pageHead('folder',name+' 文件管理',path||'远程节点文件',
+  `<button onclick="setTab('agent')">${icon('back',15)}返回</button>`);
+ $('#main').innerHTML=head+skel(3);
+ try{const q=path?('?path='+encodeURIComponent(path)):'';
+  const d=await api('/api/nodes/'+encodeURIComponent(id)+'/files'+q);
+  if(g!==gen)return;nfState.path=d.path;
+  const rows=(d.entries||[]).map(e=>{
+   const meta=e.is_dir?'目录':fmtB(e.size);
+   const when=e.mod_time?new Date(e.mod_time*1000).toLocaleString('zh-CN',{hour12:false,month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit'}):'';
+   return `<div class="frow ${e.is_dir?'clickable':''}" ${e.is_dir?`onclick="nodeFiles(nfState.id,nfState.name,${jsq(e.path)})"`:''}>
+    <span class="fic ${e.is_dir?'':'file'}">${icon(e.is_dir?'folder':'file',19)}</span>
+    <div class="fmain"><div class="fname">${esc(e.name)}${e.link?'<span class="lnk">链接</span>':''}</div>
+    <div class="fmeta">${meta}${when?' · '+when:''}${e.mode?' · '+esc(e.mode):''}</div></div>
+    <div class="facts">${e.is_dir?'':`<button onclick="event.stopPropagation();nfDownload(${jsq(e.path)})" title="下载" aria-label="下载">${icon('download',15)}<span class="blb">下载</span></button>`}
+    <button class="danger" onclick="event.stopPropagation();nfDelete(${jsq(e.path)},${jsq(e.name)},${!!e.is_dir})" title="删除" aria-label="删除">${icon('trash',15)}<span class="blb">删除</span></button></div></div>`}).join('');
+  $('#main').innerHTML=pageHead('folder',name+' 文件管理',(d.entries||[]).length+' 项'+(d.truncated?'（已截断显示前 2000）':''),
+   `<button onclick="setTab('agent')">${icon('back',15)}返回</button>`)
+  +`<div class="fpath">${nfCrumbs(d.path)}</div>
+   <div class="ftools">
+   <button class="primary" onclick="document.getElementById('nf-upload').click()">${icon('plus',15)}上传文件</button>
+   <input type="file" id="nf-upload" style="display:none" onchange="nfUpload(this)">
+   <button onclick="nfMkdir()">${icon('folder',15)}新建目录</button>
+   ${d.path!=='/'?`<button onclick="nodeFiles(nfState.id,nfState.name,${jsq(d.parent)})">${icon('back',15)}上级目录</button>`:''}
+   <button onclick="nodeFiles(nfState.id,nfState.name,nfState.path)">${icon('refresh',15)}刷新</button></div>
+   <div class="flist">${rows||emptyHTML('folder','空目录')}</div>`;
+ }catch(e){if(g===gen)$('#main').innerHTML=head+'<div class="errbox">'+esc(e.message)+'</div>'}}
+function nfDownload(path){const a=document.createElement('a');
+ a.href='/api/nodes/'+encodeURIComponent(nfState.id)+'/files/download?path='+encodeURIComponent(path);
+ a.download='';document.body.appendChild(a);a.click();a.remove();toast('开始下载')}
+async function nfUpload(input){const f=input.files&&input.files[0];input.value='';if(!f)return;
+ const send=async ow=>{const fd=new FormData();fd.append('file',f);
+  const r=await fetch('/api/nodes/'+encodeURIComponent(nfState.id)+'/files/upload?path='+
+   encodeURIComponent(nfState.path)+(ow?'&overwrite=1':''),{method:'POST',body:fd});
+  const d=await r.json().catch(()=>({}));return{r,d}};
+ toast('上传中：'+f.name+'（'+fmtB(f.size)+'）');
+ try{let{r,d}=await send(false);
+  if(r.status===409&&d.code==='exists'){
+   if(!await confirmDlg('覆盖文件','同名文件 <b>'+esc(f.name)+'</b> 已存在，覆盖？',{danger:true,confirmText:'覆盖'}))return;
+   ({r,d}=await send(true))}
+  if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+  toast('已上传 '+f.name);nodeFiles(nfState.id,nfState.name,nfState.path);
+ }catch(e){toast('上传失败：'+e.message,'err')}}
+async function nfDelete(path,name,isDir){
+ if(!await confirmDlg('删除'+(isDir?'目录':'文件'),
+  '删除节点 '+esc(nfState.name)+' 上的 <b>'+esc(path)+'</b>'+(isDir?'（含全部内容）':'')+'？不可恢复。',
+  {danger:true,confirmText:'删除'}))return;
+ try{await api('/api/nodes/'+encodeURIComponent(nfState.id)+'/files/delete',
+   {method:'POST',body:JSON.stringify({path})});
+  toast('已删除 '+name);nodeFiles(nfState.id,nfState.name,nfState.path);
+ }catch(e){toast(e.message,'err')}}
+async function nfMkdir(){const name=await promptDlg('新建目录',{placeholder:'目录名',confirmText:'新建'});
+ if(!name||!name.trim())return;
+ const path=(nfState.path==='/'?'':nfState.path)+'/'+name.trim().replace(/^\/+|\/+$/g,'');
+ try{await api('/api/nodes/'+encodeURIComponent(nfState.id)+'/files/mkdir',
+   {method:'POST',body:JSON.stringify({path})});
+  toast('已新建');nodeFiles(nfState.id,nfState.name,nfState.path);
+ }catch(e){toast(e.message,'err')}}
 /* ---------- Compose 项目 ---------- */
 async function loadCompose(){const g=++gen;const m=$('#main');m.innerHTML=skel(3);
  try{const d=await api('/api/compose');if(g!==gen)return;
@@ -1263,8 +1859,16 @@ async function loadImages(){const g=++gen;const m=$('#main');m.innerHTML=skel(3)
     <span style="display:flex;gap:7px;align-items:center">
     ${u?`<span class="badge ${u.status==='update'?'paused':u.status==='latest'?'running':'exited'}">${u.status==='update'?'有更新':u.status==='latest'?'最新':u.status==='skipped'?'本地·跳过':'查询失败'}</span>`:''}
     <button class="sm" onclick="pull(${jsq(t)})">${icon('download',13)}拉取</button></span></div>`}).join('')}
+   <div class="row" style="margin-top:9px"><span class="meta" style="margin:0">${im.used?'使用中，不能删除':''}</span>
+   <button class="sm danger" ${im.used?'disabled title="使用中，不能删除"':''} onclick="delImage(${jsq(im.id)},${jsq(im.tags[0]||im.id)})">${icon('trash',13)}删除</button></div>
    </div>`).join('')||emptyHTML('disc','暂无镜像'));
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
+async function delImage(id,name){
+ if(!await confirmDlg('删除镜像','删除镜像 <b>'+esc(name)+'</b>？不可恢复（远程镜像可重新拉取，本地构建镜像删了需重新构建）。',{danger:true,confirmText:'删除'}))return;
+ const g=gen;toast('删除中…');
+ try{await api('/api/images/'+encodeURIComponent(id),{method:'DELETE'});
+  toast('已删除 '+name);if(g===gen&&tab==='images')loadImages()}
+ catch(e){toast(e.message,'err')}}
 async function checkUpdates(){const b=$('#chk');const g=gen;
  if(b){b.disabled=true;b.textContent='检查中…'}
  try{const d=await api('/api/images/check-updates',{method:'POST'});updates={};
@@ -1279,10 +1883,10 @@ async function checkUpdates(){const b=$('#chk');const g=gen;
   if(b&&b.isConnected){b.disabled=false;b.innerHTML=icon('refresh',15)+'检查更新'}}}
 async function pull(ref){
  if(!await confirmDlg('拉取镜像','拉取 <b>'+esc(ref)+'</b> 最新镜像？（不重建容器）',{confirmText:'拉取'}))return;
- const g=gen;toast('拉取中…');
- try{await api('/api/images/pull',{method:'POST',body:JSON.stringify({image:ref})});
+ const g=gen;const closeP=showProgress('拉取 '+ref,ref);
+ try{await api('/api/images/pull',{method:'POST',body:JSON.stringify({image:ref})});closeP();
   toast('拉取完成');if(g===gen&&tab==='images')loadImages()}
- catch(e){toast(e.message,'err')}}
+ catch(e){closeP();toast(e.message,'err')}}
 /* ---------- 文件管理 ---------- */
 async function loadFiles(path){const g=++gen;stopLog();filePath=path;
  const m=$('#main');
@@ -1399,11 +2003,15 @@ async function loadClean(){const g=++gen;const m=$('#main');
    <div class="meta">${untagged?'只清无标签镜像，有标签的不动':'当前没有无标签镜像，无需清理'}</div></div>
    <div class="card"><b>未使用有标签镜像（无容器引用）</b>
    <div class="meta">${tagged.length} 个 · 约 ${fmtB(df.unused_tagged_size||0)}。含回滚/停用服务镜像，勾选后才删，默认不选。</div>
+   ${tagged.length?`<div style="display:flex;align-items:center;gap:8px;margin:10px 0 4px;padding:8px 0;border-top:1px dashed var(--line);border-bottom:1px dashed var(--line);color:var(--tx)">
+     <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:600">
+      <input type="checkbox" id="clean-select-all" onchange="toggleCleanSelectAll(this)"><span id="clean-select-all-label">全选</span></label>
+     <span class="meta" id="clean-selected-meta" style="margin-left:auto">已选 0 个 · 约 0 B</span></div>`:''}
    ${tagged.map(im=>`<label style="display:flex;align-items:center;gap:8px;margin:8px 0;color:var(--tx)">
-     <input type="checkbox" class="untagged-img" value="${esc(im.id)}">
+     <input type="checkbox" class="untagged-img" value="${esc(im.id)}" data-size="${im.size||0}" onchange="updateCleanSelection()">
      <span style="flex:1;min-width:0;word-break:break-all">${esc((im.tags||[]).join(', '))}</span>
      <b>${fmtB(im.size)}</b></label>`).join('')||'<div class="meta">无</div>'}
-   <div class="acts"><button class="danger" ${tagged.length?'':'disabled'} onclick="pruneTagged()">${icon('trash',14)}删除勾选镜像</button></div></div>
+   <div class="acts"><button class="danger" id="clean-delete-btn" ${tagged.length?'':'disabled'} onclick="pruneTagged()">${icon('trash',14)}删除勾选镜像</button></div></div>
    <div class="card"><b>构建缓存</b>
    <div class="meta">总计 ${fmtB(df.build_cache_size)} · 可回收约 ${fmtB(df.build_cache_reclaimable)}</div>
    <div class="rankbar"><i style="width:${df.build_cache_size?clampPct(df.build_cache_reclaimable/df.build_cache_size*100):0}%"></i></div>
@@ -1416,9 +2024,24 @@ async function prune(img,cache){
   toast('删除 '+(d.images_deleted||0)+' 个，回收 '+fmtB((d.images_reclaimed||0)+(d.cache_reclaimed||0)));
   if(g===gen&&tab==='clean')loadClean()}
  catch(e){toast(e.message,'err')}}
+function updateCleanSelection(){const boxes=[...document.querySelectorAll('.untagged-img')];
+ const sel=boxes.filter(x=>x.checked);
+ const size=sel.reduce((s,x)=>s+(+x.dataset.size||0),0);
+ const meta=$('#clean-selected-meta');if(meta)meta.textContent='已选 '+sel.length+' 个 · 约 '+fmtB(size);
+ const all=$('#clean-select-all');
+ if(all){all.checked=boxes.length>0&&sel.length===boxes.length;
+  all.indeterminate=sel.length>0&&sel.length<boxes.length}
+ const lab=$('#clean-select-all-label');
+ if(lab)lab.textContent=(boxes.length>0&&sel.length===boxes.length)?'取消全选':'全选';
+ const btn=$('#clean-delete-btn');
+ if(btn)btn.innerHTML=icon('trash',14)+(sel.length?'删除已选 '+sel.length+' 个镜像':'删除勾选镜像');
+ return{count:sel.length,size}}
+function toggleCleanSelectAll(el){document.querySelectorAll('.untagged-img').forEach(x=>x.checked=el.checked);
+ updateCleanSelection()}
 async function pruneTagged(){const ids=[...document.querySelectorAll('.untagged-img:checked')].map(x=>x.value);
  if(!ids.length){toast('先勾选要删除的镜像','warn');return}
- if(!await confirmDlg('删除镜像','确认删除勾选的 '+ids.length+' 个有标签镜像？含回滚镜像时将失去回滚。',
+ const sel=updateCleanSelection();
+ if(!await confirmDlg('删除镜像','确认删除勾选的 '+ids.length+' 个有标签镜像（约 '+fmtB(sel.size)+'）？含回滚镜像时将失去回滚。',
    {danger:true,confirmText:'删除'}))return;
  const g=gen;
  try{const d=await api('/api/prune',{method:'POST',body:JSON.stringify({image_ids:ids})});

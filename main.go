@@ -33,7 +33,45 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.17"
+const version = "0.7.38"
+
+// 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
+type updProgress struct {
+	Key     string `json:"key"`
+	Name    string `json:"name"`
+	Stage   string `json:"stage"`
+	Detail  string `json:"detail"`
+	Percent int    `json:"percent"`
+	Done    bool   `json:"done"`
+	Error   string `json:"error,omitempty"`
+	Updated int64  `json:"updated"`
+}
+
+var updMu sync.Mutex
+var updMap = map[string]*updProgress{}
+
+func setProgress(key, name, stage, detail string, pct int, done bool, errStr string) {
+	updMu.Lock()
+	defer updMu.Unlock()
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	updMap[key] = &updProgress{Key: key, Name: name, Stage: stage, Detail: detail, Percent: pct, Done: done, Error: errStr, Updated: time.Now().Unix()}
+}
+func apiUpdateProgress(w http.ResponseWriter, r *http.Request) {
+	key := r.URL.Query().Get("key")
+	updMu.Lock()
+	pr := updMap[key]
+	updMu.Unlock()
+	if pr == nil {
+		writeJSON(w, 200, map[string]any{"found": false})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"found": true, "progress": pr})
+}
 
 // indexHTML：内嵌的前端页面（单文件网页界面）
 //
@@ -666,20 +704,32 @@ func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
 	if cfg, ok := full["Config"].(map[string]any); ok {
 		tty, _ = cfg["Tty"].(bool)
 	}
-	code, raw, err := dockerDo(ctx, "GET",
-		"/containers/"+url.PathEscape(ci.ID)+"/logs?stdout=1&stderr=1&timestamps=1&tail="+tail, nil)
-	if err != nil || code >= 300 {
-		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("日志读取失败 %d %s", code, strings.TrimSpace(string(raw)))})
-		return
-	}
-	var segs []logLine
-	if tty {
-		segs = []logLine{{Text: ansiRe.ReplaceAllString(string(raw), "")}}
-	} else {
-		segs = demuxLogSegments(raw)
-		for i := range segs {
-			segs[i].Text = ansiRe.ReplaceAllString(segs[i].Text, "")
+	// 优先直读宿主机 json-file 日志尾部：Docker 的 tail 读取在日志文件
+	// 被外部截断（清空日志）后会卡死（fbz 实测 tail 任意行数无响应，
+	// 全量/since 正常），直读文件绕开该路径且更快。
+	segs, fileOK := readLogFileTail(ci, tailN)
+	if !fileOK {
+		// 兜底走 Docker API，但限时 10 秒，绝不让前端无限加载中
+		dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		code, raw, err := dockerDo(dctx, "GET",
+			"/containers/"+url.PathEscape(ci.ID)+"/logs?stdout=1&stderr=1&timestamps=1&tail="+tail, nil)
+		cancel()
+		if err != nil || code >= 300 {
+			msg := strings.TrimSpace(string(raw))
+			if err != nil {
+				msg = "Docker 日志接口超时/无响应，可点重试；若持续，重启该容器可恢复"
+			}
+			writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("日志读取失败 %d %s", code, msg)})
+			return
 		}
+		if tty {
+			segs = []logLine{{Text: string(raw)}}
+		} else {
+			segs = demuxLogSegments(raw)
+		}
+	}
+	for i := range segs {
+		segs[i].Text = ansiRe.ReplaceAllString(segs[i].Text, "")
 	}
 	lines := parseLogLines(segs)
 	var b strings.Builder
@@ -693,6 +743,96 @@ func apiContainerLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, 200, map[string]any{"logs": b.String(), "lines": lines,
 		"id": shortID(ci.ID), "name": strings.TrimPrefix(ci.Name, "/")})
+}
+
+// readLogFileTail 直读宿主机 json-file 日志（挂载于 dockerLogRoot），
+// 取最后 tailN 行。文件不存在/非 json-file 时返回 ok=false 走 API 兜底。
+// 每文件最多读尾部 16MB，避免大日志全量载入。
+func readLogFileTail(ci *containerInspect, tailN int) ([]logLine, bool) {
+	m := logPathRe.FindStringSubmatch(ci.LogPath)
+	if m == nil || m[1] != ci.ID || m[2] != ci.ID {
+		return nil, false
+	}
+	dir := filepath.Join(dockerLogRoot, ci.ID)
+	main := filepath.Join(dir, ci.ID+"-json.log")
+	if _, err := os.Stat(main); err != nil {
+		return nil, false
+	}
+	// 主文件不够行数时往轮转文件补（.1 最新轮转，数字越大越旧）
+	var chunks [][]logLine
+	total := 0
+	for i := 0; i <= 5 && total < tailN; i++ {
+		path := main
+		if i > 0 {
+			path = fmt.Sprintf("%s.%d", main, i)
+		}
+		lines := readJSONLogTail(path, tailN-total)
+		if len(lines) == 0 {
+			if i == 0 {
+				return []logLine{}, true // 日志为空也是成功，不走会卡死的 API
+			}
+			continue
+		}
+		chunks = append([][]logLine{lines}, chunks...)
+		total += len(lines)
+	}
+	var segs []logLine
+	for _, c := range chunks {
+		segs = append(segs, c...)
+	}
+	if len(segs) > tailN {
+		segs = segs[len(segs)-tailN:]
+	}
+	return segs, true
+}
+
+// readJSONLogTail 读单个 json-file 日志尾部最多 n 行，解析为带时间戳前缀的段。
+func readJSONLogTail(path string, n int) []logLine {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil || fi.Size() == 0 {
+		return nil
+	}
+	const maxRead = 16 << 20
+	start := int64(0)
+	if fi.Size() > maxRead {
+		start = fi.Size() - maxRead
+	}
+	buf := make([]byte, fi.Size()-start)
+	if _, err := f.ReadAt(buf, start); err != nil && len(buf) == 0 {
+		return nil
+	}
+	text := string(buf)
+	if start > 0 { // 丢弃可能被截断的首行
+		if i := strings.IndexByte(text, '\n'); i >= 0 {
+			text = text[i+1:]
+		}
+	}
+	rawLines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	if len(rawLines) > n {
+		rawLines = rawLines[len(rawLines)-n:]
+	}
+	var out []logLine
+	for _, rl := range rawLines {
+		if strings.TrimSpace(rl) == "" {
+			continue
+		}
+		var e struct {
+			Log    string `json:"log"`
+			Stream string `json:"stream"`
+			Time   string `json:"time"`
+		}
+		if json.Unmarshal([]byte(rl), &e) != nil {
+			out = append(out, logLine{Text: rl + "\n"})
+			continue
+		}
+		out = append(out, logLine{Stream: e.Stream, Text: e.Time + " " + e.Log})
+	}
+	return out
 }
 
 // demuxLogSegments strips Docker's 8-byte multiplexed stream headers,
@@ -772,12 +912,10 @@ func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cleared := fi.Size()
-	f, err := os.OpenFile(main, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
+	if err := os.Truncate(main, 0); err != nil {
 		writeJSON(w, 502, map[string]any{"error": "截断日志失败: " + err.Error()})
 		return
 	}
-	_ = f.Close()
 	rotated := 0
 	if ents, err := os.ReadDir(dir); err == nil {
 		for _, e := range ents {
@@ -791,7 +929,11 @@ func apiContainerLogsClear(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "cleared_bytes": cleared, "rotated_removed": rotated,
+	remain := int64(0)
+	if st, err := os.Stat(main); err == nil {
+		remain = st.Size()
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "cleared_bytes": cleared, "remaining_bytes": remain, "rotated_removed": rotated,
 		"id": shortID(ci.ID), "name": strings.TrimPrefix(ci.Name, "/")})
 }
 
@@ -851,10 +993,15 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "容器无镜像信息"})
 		return
 	}
-	if err := pullImage(ctx, image); err != nil {
+	setProgress(name, name, "拉取镜像", image, 2, false, "")
+	if err := pullImageProgress(ctx, image, func(pct int, detail string) {
+		setProgress(name, name, "拉取镜像", detail, 2+pct*68/100, false, "")
+	}); err != nil {
+		setProgress(name, name, "拉取失败", image, 0, true, err.Error())
 		writeJSON(w, 502, map[string]any{"error": "拉取失败: " + err.Error()})
 		return
 	}
+	setProgress(name, name, "停止旧容器", name, 75, false, "")
 	wasRunning := ci.State.Running
 	if wasRunning {
 		code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/stop?t=15", nil)
@@ -877,6 +1024,7 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 	// rollback restores the old container; returns "" on success or
 	// a description of what failed (old name kept for manual rescue).
 	rollback := func(msg string) {
+		setProgress(name, name, "更新失败，正在回滚", msg, 90, false, "")
 		var fails []string
 		if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/rename?name="+url.QueryEscape(name), nil); err != nil || code >= 300 {
 			fails = append(fails, fmt.Sprintf("改回原名失败 %d %s", code, strings.TrimSpace(string(raw))))
@@ -887,12 +1035,14 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if len(fails) == 0 {
+			setProgress(name, name, "更新失败（已回滚）", msg, 100, true, msg)
 			writeJSON(w, 502, map[string]any{"error": msg + "（已回滚旧容器）"})
 		} else {
 			writeJSON(w, 502, map[string]any{"error": msg + "（回滚失败：" + strings.Join(fails, "；") +
 				"；旧容器现名为 " + oldName + "，请手动处理）"})
 		}
 	}
+	setProgress(name, name, "创建新容器", name, 85, false, "")
 	createBody := map[string]any{}
 	for k, v := range cfg {
 		createBody[k] = v
@@ -1005,6 +1155,7 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	setProgress(name, name, "启动新容器", name, 95, false, "")
 	if wasRunning {
 		if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(created.ID)+"/start", nil); err != nil || (code >= 300 && code != 304) {
 			_, _, _ = dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(created.ID)+"?force=1", nil)
@@ -1017,6 +1168,7 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 		out["warning"] = fmt.Sprintf("新容器已就绪，但旧容器 %s 删除失败 %d %s，请手动删除",
 			oldName, code, strings.TrimSpace(string(raw)))
 	}
+	setProgress(name, name, "更新完成", name, 100, true, "")
 	writeJSON(w, 200, out)
 }
 
@@ -1065,13 +1217,15 @@ func isLocalProductImage(ref string) bool {
 }
 
 // pullImage：拉取镜像（本地产品镜像硬拦截，绝不发出拉取请求）
-func pullImage(ctx context.Context, ref string) error {
+func pullImage(ctx context.Context, ref string) error { return pullImageProgress(ctx, ref, nil) }
+
+// pullImageProgress：流式拉取并回调进度（按层汇总 current/total）
+func pullImageProgress(ctx context.Context, ref string, cb func(pct int, detail string)) error {
 	if isLocalProductImage(ref) {
 		return fmt.Errorf("本地镜像 %s 不拉取（本地构建，无远程仓库）", ref)
 	}
 	var q url.Values
 	if strings.Contains(ref, "@") {
-		// Digest ref: pull by digest, no tag parameter (P1-5).
 		q = url.Values{"fromImage": {ref}}
 	} else {
 		_, _, tag := splitImageRef(ref)
@@ -1081,21 +1235,90 @@ func pullImage(ctx context.Context, ref string) error {
 		}
 		q = url.Values{"fromImage": {name}, "tag": {tag}}
 	}
-	code, raw, err := dockerDo(ctx, "POST", "/images/create?"+q.Encode(), nil)
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", "http://docker/images/create?"+q.Encode(), nil)
 	if err != nil {
 		return err
 	}
-	if code >= 300 {
+	resp, err := dockerClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		return fmt.Errorf("%s", strings.TrimSpace(string(raw)))
 	}
-	// stream may carry error lines
-	for _, line := range strings.Split(string(raw), "\n") {
-		var m map[string]any
-		if json.Unmarshal([]byte(line), &m) == nil {
-			if e, ok := m["error"].(string); ok && e != "" {
-				return fmt.Errorf("%s", e)
+	type layer struct {
+		cur, tot int64
+		done     bool
+	}
+	layers := map[string]*layer{}
+	dec := json.NewDecoder(resp.Body)
+	for {
+		var m struct {
+			Status         string                         `json:"status"`
+			ID             string                         `json:"id"`
+			Error          string                         `json:"error"`
+			ProgressDetail struct{ Current, Total int64 } `json:"progressDetail"`
+		}
+		if err := dec.Decode(&m); err != nil {
+			if err == io.EOF {
+				break
+			}
+			return err
+		}
+		if m.Error != "" {
+			return fmt.Errorf("%s", m.Error)
+		}
+		if m.ID != "" {
+			l := layers[m.ID]
+			if l == nil {
+				l = &layer{}
+				layers[m.ID] = l
+			}
+			if m.ProgressDetail.Total > 0 {
+				l.tot = m.ProgressDetail.Total
+			}
+			if m.ProgressDetail.Current > 0 {
+				l.cur = m.ProgressDetail.Current
+			}
+			if strings.Contains(m.Status, "Download complete") || strings.Contains(m.Status, "Already exists") || strings.Contains(m.Status, "Pull complete") {
+				l.done = true
+				if l.tot > 0 {
+					l.cur = l.tot
+				}
 			}
 		}
+		if cb != nil {
+			var cur, tot int64
+			doneN := 0
+			for _, l := range layers {
+				cur += l.cur
+				tot += l.tot
+				if l.done {
+					doneN++
+				}
+			}
+			pct := 0
+			if tot > 0 {
+				pct = int(cur * 100 / tot)
+			} else if len(layers) > 0 {
+				pct = doneN * 100 / len(layers)
+			}
+			detail := m.Status
+			if len(layers) > 0 {
+				detail = fmt.Sprintf("%s · %d/%d 层", m.Status, doneN, len(layers))
+			}
+			cb(pct, detail)
+		}
+	}
+	if cb != nil {
+		cb(100, "拉取完成")
 	}
 	return nil
 }
@@ -1153,6 +1376,95 @@ func apiImages(w http.ResponseWriter, r *http.Request) {
 	}
 	sort.Slice(results, func(i, j int) bool { return results[i].Created > results[j].Created })
 	writeJSON(w, 200, map[string]any{"images": results})
+}
+
+// translateImageDeleteError：把 Docker 删除镜像的英文报错翻成中文可操作提示
+func translateImageDeleteError(code int, raw []byte) string {
+	msg := strings.ToLower(string(raw))
+	switch {
+	case strings.Contains(msg, "dependent child"):
+		return "有子镜像依赖（新版本镜像基于它构建），需先删新版本"
+	case strings.Contains(msg, "being used by") || strings.Contains(msg, "is in use") || strings.Contains(msg, "used by container"):
+		return "正被容器使用，不能删除"
+	case strings.Contains(msg, "no such image"):
+		return "镜像不存在（可能已删除）"
+	case code == 409:
+		return "与现有镜像/容器冲突，暂时不能删除"
+	default:
+		return fmt.Sprintf("删除失败（%d）", code)
+	}
+}
+
+// deleteImageTags：按 tag 逐个删（只摘标签，不因父子依赖冲突）；
+// 无 tag 时按 ID 删。返回失败的 ref 与中文原因，全部成功返回空。
+func deleteImageTags(ctx context.Context, tags []string, id string) []string {
+	refs := []string{}
+	for _, t := range tags {
+		if t != "" && t != "<none>:<none>" {
+			refs = append(refs, t)
+		}
+	}
+	if len(refs) == 0 {
+		refs = []string{id}
+	}
+	var fails []string
+	for _, ref := range refs {
+		code, raw, err := dockerDo(ctx, "DELETE", "/images/"+url.PathEscape(ref)+"?force=0&noprune=0", nil)
+		if err != nil {
+			fails = append(fails, ref+"：删除请求失败")
+			continue
+		}
+		if code >= 300 {
+			fails = append(fails, ref+"："+translateImageDeleteError(code, raw))
+		}
+	}
+	return fails
+}
+
+// apiImageDelete：删除未使用镜像（使用中拒绝，多 tag 逐个删）
+func apiImageDelete(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	var imgs []imageItem
+	if err := dockerJSON(ctx, "GET", "/images/json?all=0", nil, &imgs); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	var target *imageItem
+	for i := range imgs {
+		if shortID(imgs[i].ID) == id || imgs[i].ID == id || strings.TrimPrefix(imgs[i].ID, "sha256:") == id {
+			target = &imgs[i]
+			break
+		}
+	}
+	if target == nil {
+		writeJSON(w, 404, map[string]any{"error": "镜像不存在"})
+		return
+	}
+	var conts []containerListItem
+	if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &conts); err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	for _, c := range conts {
+		if c.ImageID == target.ID {
+			writeJSON(w, 409, map[string]any{"error": "镜像使用中（容器 " + containerName(c) + "），不能删除"})
+			return
+		}
+	}
+	tags := []string{}
+	for _, t := range target.RepoTags {
+		if t != "" && t != "<none>:<none>" {
+			tags = append(tags, t)
+		}
+	}
+	if fails := deleteImageTags(ctx, tags, target.ID); len(fails) > 0 {
+		writeJSON(w, 502, map[string]any{"error": "删除失败：" + strings.Join(fails, "；")})
+		return
+	}
+	// tag 摘完后若无子镜像依赖，再按 ID 回收层（有依赖时失败忽略，层与子镜像共享）
+	_, _, _ = dockerDo(ctx, "DELETE", "/images/"+url.PathEscape(target.ID)+"?force=0&noprune=0", nil)
+	writeJSON(w, 200, map[string]any{"ok": true, "deleted": tags, "size": target.Size})
 }
 
 // remoteDigest queries the registry manifest digest for a ref.
@@ -1328,10 +1640,15 @@ func apiPull(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "缺镜像名"})
 		return
 	}
-	if err := pullImage(r.Context(), body.Image); err != nil {
+	setProgress(body.Image, body.Image, "拉取镜像", body.Image, 2, false, "")
+	if err := pullImageProgress(r.Context(), body.Image, func(pct int, detail string) {
+		setProgress(body.Image, body.Image, "拉取镜像", detail, pct, false, "")
+	}); err != nil {
+		setProgress(body.Image, body.Image, "拉取失败", body.Image, 0, true, err.Error())
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
+	setProgress(body.Image, body.Image, "拉取完成", body.Image, 100, true, "")
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -1343,6 +1660,7 @@ func apiSystemDF(w http.ResponseWriter, r *http.Request) {
 			ID         string   `json:"Id"`
 			RepoTags   []string `json:"RepoTags"`
 			Size       int64    `json:"Size"`
+			Created    int64    `json:"Created"`
 			Containers int      `json:"Containers"`
 		} `json:"Images"`
 		BuildCache []struct {
@@ -1430,6 +1748,7 @@ func apiPrune(w http.ResponseWriter, r *http.Request) {
 				ID         string   `json:"Id"`
 				RepoTags   []string `json:"RepoTags"`
 				Size       int64    `json:"Size"`
+				Created    int64    `json:"Created"`
 				Containers int      `json:"Containers"`
 			} `json:"Images"`
 		}
@@ -1437,26 +1756,61 @@ func apiPrune(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 502, map[string]any{"error": err.Error()})
 			return
 		}
-		byID := map[string]int{}
-		sizeByID := map[string]int64{}
+		type sel struct {
+			id      string
+			tags    []string
+			size    int64
+			created int64
+		}
+		byID := map[string]sel{}
+		containersByID := map[string]int{}
 		for _, im := range df.Images {
-			byID[im.ID] = im.Containers
-			sizeByID[im.ID] = im.Size
+			byID[im.ID] = sel{id: im.ID, tags: im.RepoTags, size: im.Size, created: im.Created}
+			containersByID[im.ID] = im.Containers
 		}
 		deleted, failed := 0, []string{}
 		var reclaimed int64
+		var queue []sel
 		for _, id := range body.ImageIDs {
-			if c, ok := byID[id]; !ok || c > 0 {
-				failed = append(failed, id+" 使用中或不存在")
+			im, ok := byID[id]
+			if !ok || containersByID[id] > 0 {
+				name := id
+				if ok && len(im.tags) > 0 {
+					name = im.tags[0]
+				}
+				failed = append(failed, name+"：使用中或不存在")
 				continue
 			}
-			code, raw, err := dockerDo(ctx, "DELETE", "/images/"+url.PathEscape(id)+"?force=0&noprune=0", nil)
-			if err != nil || code >= 300 {
-				failed = append(failed, fmt.Sprintf("%s %d %s", id, code, strings.TrimSpace(string(raw))))
-				continue
+			queue = append(queue, im)
+		}
+		// 子镜像先删：新版本（子）排前面，父镜像随后才可回收；
+		// 按 tag 摘标签本身不受依赖冲突，多轮重试兜底顺序问题。
+		sort.Slice(queue, func(i, j int) bool { return queue[i].created > queue[j].created })
+		for len(queue) > 0 {
+			var rest []sel
+			progress := false
+			for _, im := range queue {
+				if fails := deleteImageTags(ctx, im.tags, im.id); len(fails) > 0 {
+					rest = append(rest, im)
+					continue
+				}
+				// tag 已摘；无子依赖时顺手按 ID 回收层，有依赖忽略
+				_, _, _ = dockerDo(ctx, "DELETE", "/images/"+url.PathEscape(im.id)+"?force=0&noprune=0", nil)
+				deleted++
+				reclaimed += im.size
+				progress = true
 			}
-			deleted++
-			reclaimed += sizeByID[id]
+			if !progress {
+				for _, im := range rest {
+					name := im.id
+					if len(im.tags) > 0 {
+						name = im.tags[0]
+					}
+					failed = append(failed, name+"：有子镜像依赖或正被使用，先删新版本/停用容器后再试")
+				}
+				break
+			}
+			queue = rest
 		}
 		out["tagged_deleted"] = deleted
 		out["tagged_reclaimed"] = reclaimed
@@ -1479,6 +1833,13 @@ func apiPrune(w http.ResponseWriter, r *http.Request) {
 
 // main：程序入口：加载数据、启动后台循环、注册路由、监听端口
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		fmt.Println("tesen", version)
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "agent" {
+		_ = os.Setenv("AGENT_MODE", "1")
+	}
 	if agentMode() {
 		runAgent()
 		return
@@ -1490,6 +1851,8 @@ func main() {
 	go autoUpdateLoop()
 	go alertLoop()
 	go expiryLoop()
+	go monthlyTrafficLoop()
+	go nodeAutoUpdateLoop()
 	go tgPollLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
@@ -1626,6 +1989,8 @@ func main() {
 	mux.HandleFunc("GET /api/images", requireAuth(apiImages))
 	mux.HandleFunc("POST /api/images/check-updates", requireAuth(apiCheckUpdates))
 	mux.HandleFunc("POST /api/images/pull", requireAuth(apiPull))
+	mux.HandleFunc("GET /api/update-progress", requireAuth(apiUpdateProgress))
+	mux.HandleFunc("DELETE /api/images/{id}", requireAuth(apiImageDelete))
 	mux.HandleFunc("GET /api/system/df", requireAuth(apiSystemDF))
 	mux.HandleFunc("GET /api/system", requireAuth(apiSystem))
 	mux.HandleFunc("GET /api/settings", requireAuth(apiSettings))
@@ -1647,15 +2012,28 @@ func main() {
 	mux.HandleFunc("POST /api/tg/bind-code", requireAuth(apiTGBindCode))
 	mux.HandleFunc("POST /api/tg/unbind", requireAuth(apiTGUnbind))
 	mux.HandleFunc("POST /api/tg/test", requireAuth(apiTGTest))
+	mux.HandleFunc("GET /agent-bin/install.sh", apiAgentInstall)
+	mux.HandleFunc("GET /agent-bin/{name}", apiAgentBin)
+	mux.HandleFunc("POST /agent-bin/report", apiAgentReport)
+	mux.HandleFunc("GET /agent-bin/version", apiAgentVersion)
+	mux.HandleFunc("GET /api/nodes/pending", requireAuth(apiPendingNode))
+	mux.HandleFunc("DELETE /api/nodes/pending", requireAuth(apiPendingNode))
 	mux.HandleFunc("GET /api/nodes", requireAuth(apiNodes))
 	mux.HandleFunc("POST /api/nodes", requireAuth(apiNodes))
 	mux.HandleFunc("DELETE /api/nodes/{id}", requireAuth(apiNodeDelete))
 	mux.HandleFunc("PUT /api/nodes/local", requireAuth(apiLocalNodeMeta))
 	mux.HandleFunc("POST /api/nodes/local/renew", requireAuth(apiLocalNodeRenew))
 	mux.HandleFunc("PUT /api/nodes/{id}", requireAuth(apiNodeMeta))
+	mux.HandleFunc("GET /api/nodes/{id}/traffic", requireAuth(apiNodeTraffic))
 	mux.HandleFunc("POST /api/nodes/{id}/renew", requireAuth(apiNodeRenew))
+	mux.HandleFunc("POST /api/nodes/{id}/update", requireAuth(apiNodeUpdate))
 	mux.HandleFunc("GET /api/nodes/{id}/containers", requireAuth(apiNodeContainers))
 	mux.HandleFunc("POST /api/nodes/{id}/containers/{cid}/{action}", requireAuth(apiNodeContainerAction))
+	mux.HandleFunc("GET /api/nodes/{id}/files", requireAuth(nodeFileProxy("list")))
+	mux.HandleFunc("GET /api/nodes/{id}/files/download", requireAuth(nodeFileProxy("download")))
+	mux.HandleFunc("POST /api/nodes/{id}/files/upload", requireAuth(nodeFileProxy("upload")))
+	mux.HandleFunc("POST /api/nodes/{id}/files/delete", requireAuth(nodeFileProxy("delete")))
+	mux.HandleFunc("POST /api/nodes/{id}/files/mkdir", requireAuth(nodeFileProxy("mkdir")))
 	mux.HandleFunc("POST /api/containers/batch", requireAuth(apiContainerBatch))
 	mux.HandleFunc("POST /api/containers/{id}/exec", requireAuth(apiContainerExec))
 	mux.HandleFunc("GET /api/ports", requireAuth(apiPorts))
@@ -1669,7 +2047,7 @@ func main() {
 	addr := env("ADDR", ":8420")
 	log.Printf("Tesen %s listening %s (sock %s)", version, addr, sockPath)
 	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout: 120 * time.Second, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
+		ReadTimeout: 10 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	log.Fatal(srv.ListenAndServe())
 }
 

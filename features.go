@@ -46,15 +46,15 @@ type appSettings struct {
 		Name string `json:"name"`
 		URL  string `json:"url"`
 	} `json:"custom_links"`
-	LastAutoRun  string  `json:"last_auto_run,omitempty"`
+	LastAutoRun string `json:"last_auto_run,omitempty"`
 	// 自动更新当日尝试状态落盘：重启/升级不重置，
 	// 避免 attempt 回到 1 反复发「将重试」通知刷屏。
-	AutoAttemptDay      string `json:"auto_attempt_day,omitempty"`
-	AutoAttempts        int    `json:"auto_attempts,omitempty"`
-	AutoLastAttemptUnix int64  `json:"auto_last_attempt_unix,omitempty"`
-	AlertEnabled bool    `json:"alert_enabled"`
-	AlertCPUPct  float64 `json:"alert_cpu_pct"`
-	AlertMemPct  float64 `json:"alert_mem_pct"`
+	AutoAttemptDay      string  `json:"auto_attempt_day,omitempty"`
+	AutoAttempts        int     `json:"auto_attempts,omitempty"`
+	AutoLastAttemptUnix int64   `json:"auto_last_attempt_unix,omitempty"`
+	AlertEnabled        bool    `json:"alert_enabled"`
+	AlertCPUPct         float64 `json:"alert_cpu_pct"`
+	AlertMemPct         float64 `json:"alert_mem_pct"`
 }
 
 var (
@@ -260,7 +260,7 @@ func hasAlertChannel() bool {
 
 // auto-update scheduler: once a day at configured time, check
 // named containers' images and recreate those with updates.
-// Default off; Davide's 03:30 dockter->qB host script untouched.
+// Default off; 用户 03:30 dockter->qB host script untouched.
 var (
 	autoMu      sync.Mutex
 	autoRunning bool
@@ -466,11 +466,13 @@ type fakeRW struct {
 }
 
 // Header：假响应头（实现 http.ResponseWriter）
-func (f *fakeRW) Header() http.Header         { return f.header }
+func (f *fakeRW) Header() http.Header { return f.header }
+
 // Write：假响应写入（实现 http.ResponseWriter）
 func (f *fakeRW) Write(b []byte) (int, error) { return f.body.Write(b) }
+
 // WriteHeader：假响应状态码（实现 http.ResponseWriter）
-func (f *fakeRW) WriteHeader(code int)        { f.code = code }
+func (f *fakeRW) WriteHeader(code int) { f.code = code }
 
 // ---------- system overview / traffic ----------
 // apiSystem：接口：系统总览（负载/内存/磁盘/流量/版本）
@@ -534,6 +536,9 @@ func apiSystem(w http.ResponseWriter, r *http.Request) {
 		for k, v := range t {
 			out[k] = v
 		}
+	}
+	if pct, ok := cpuPct(); ok {
+		out["cpu_pct"] = pct
 	}
 	out["local_meta"] = localMetaSnapshot().out()
 	writeJSON(w, 200, out)

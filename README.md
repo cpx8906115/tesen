@@ -29,7 +29,14 @@ docker compose up -d --build
 
 ## Agent 模式（远程节点）
 
-远程主机用同一镜像以 Agent 模式运行：设置 `AGENT_MODE=1` 和一串长令牌 `AGENT_TOKEN`，再到主机的「Agent 节点」页添加。节点页可自动生成令牌和可直接复制的 `docker run` 命令。Agent 只开放令牌鉴权接口，没有管理员密码面；建议只在内网/VPN 暴露 Agent 端口。
+远程主机以 Agent 模式运行：设置 `AGENT_MODE=1` 和一串长令牌 `AGENT_TOKEN`，再到主机的「Agent 节点」页添加。节点页可自动生成令牌和可直接复制的安装命令，二选一：
+
+- **二进制一键安装（免 Docker）**：目标机 root 执行 `curl -fsSL http://主节点:8420/agent-bin/install.sh | sh -s -- <令牌>`，自动下载对应架构（amd64/arm64）二进制并装为 systemd 服务。有 Docker 时自动启用完整容器管理；无 Docker 时为系统节点（CPU/内存/磁盘/负载/流量/到期）。命令末尾加 `docker` 参数可顺带安装 Docker，装好后自动启用容器管理。
+- **Docker 运行**：目标机已有镜像时用节点页给出的 `docker run` 命令。
+
+Agent 只开放令牌鉴权接口，没有管理员密码面；建议只在内网/VPN 暴露 Agent 端口。
+
+**Agent 自动更新**（默认开，节点编辑里可关）：主节点升级后自动把新版推送给版本落后的 Agent（SHA256 校验、旧版备份、失败自动回滚、令牌/配置保留）；Agent 也会自检主节点版本。旧版 Agent 需先在目标机重跑一次安装命令，之后自动更新。主节点回连地址可用 `AGENT_UPDATE_BASE` 覆盖。
 
 ## 配置
 
@@ -47,6 +54,7 @@ docker compose up -d --build
 | 文件 | 说明 |
 | --- | --- |
 | `main.go` | 入口、认证、容器/日志/镜像/更新/清理接口 |
+| `update.go` | 远程 Agent 自动更新（推送+自检、校验、回滚） |
 | `agent.go` | Agent 节点、到期/续费/费用、流量统计、批量/终端/端口/磁盘、告警巡检 |
 | `features.go` | 导航总览、Compose、文件管理、卷/网络、设置、备份导出 |
 | `tg.go` | Telegram Bot 指令控制 |
