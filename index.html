@@ -779,20 +779,21 @@ async function boot(){try{const st=await api('/api/auth/state');
   <button class="primary" onclick="boot()">${icon('refresh',17)}重试</button></div></div>`}}
 function loginPage(setup){$('#app').innerHTML=`<div class="login"><div class="login-card">
  <div class="brand"><span class="bic">${brandMark(26)}</span><span>Te<b>sen</b></span></div>
- <p class="sub">${setup?'首次使用，设置管理员密码（独立于 Tesea）':'输入管理员密码'}</p>
+ <p class="sub">${setup?'首次使用，设置管理员账号和密码':'输入管理员账号和密码'}</p>
+ <input id="uname" placeholder="管理员账号" autocomplete="username" value="admin">
  <div class="pwwrap"><input id="pw" type="password" placeholder="密码" autocomplete="${setup?'new-password':'current-password'}">
  <button class="eye" onclick="togglePw('pw',this)" aria-label="显示密码">${icon('eye',19)}</button></div>
  ${setup?`<div class="pwwrap"><input id="pw2" type="password" placeholder="再输入一次确认" autocomplete="new-password">
  <button class="eye" onclick="togglePw('pw2',this)" aria-label="显示密码">${icon('eye',19)}</button></div>`:''}
  <button class="primary" onclick="doLogin(${setup})">${setup?'设置并进入':'登录'}</button></div></div>`;
  const go=e=>{if(e.key==='Enter')doLogin(setup)};
- $('#pw').addEventListener('keydown',go);$('#pw2')?.addEventListener('keydown',go);$('#pw').focus()}
+ $('#pw').addEventListener('keydown',go);$('#pw2')?.addEventListener('keydown',go);$('#uname').focus()}
 function togglePw(id,btn){const i=$('#'+id);const show=i.type==='password';
  i.type=show?'text':'password';btn.innerHTML=icon(show?'eyeoff':'eye',19)}
 async function doLogin(setup){const pw=$('#pw').value;
  if(setup&&pw!==$('#pw2').value){toast('两次密码不一致','err');return}
  try{await api(setup?'/api/auth/setup':'/api/auth/login',
-  {method:'POST',body:JSON.stringify({password:pw})});mainPage()}catch(e){toast(e.message,'err')}}
+  {method:'POST',body:JSON.stringify({username:$('#uname').value.trim(),password:pw})});mainPage()}catch(e){toast(e.message,'err')}}
 /* ---------- 外壳（侧边栏/顶栏/底栏/路由） ---------- */
 const SIDE=[['','nav','home','主界面'],['','logs','logs','日志'],
  ['容器管理','containers','box','容器'],['容器管理','compose','layers','Compose'],
@@ -2114,17 +2115,17 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <div class="card"><b>${icon('sun',16)} 主题</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button><div class="acts" style="border:0;padding-top:4px">
    ${['auto','dark','light'].map(t=>`<button data-theme-btn="${t}" class="${s.theme===t?'primary':''}" onclick="setTheme('${t}')">${{auto:'跟随系统',dark:'深色',light:'浅色'}[t]}</button>`).join('')}</div>
    <div class="meta info-body">切换立即生效并单独保存，不影响本页未保存的其它输入。</div></div>
-   <div class="card fold-card" id="pwcard"><button class="fold-head" onclick="togglePwCard()" aria-expanded="false" aria-controls="pwbody"><b>${icon('shield',16)} 修改管理员密码</b><span class="chev">${icon('chev',16)}</span></button>
+   <div class="card fold-card" id="pwcard"><button class="fold-head" onclick="togglePwCard()" aria-expanded="false" aria-controls="pwbody"><b>${icon('shield',16)} 管理员账号与密码</b><span class="chev">${icon('chev',16)}</span></button>
    <div class="fold-body" id="pwbody">
-   <div class="meta">改密后其它已登录会话全部失效，本浏览器保持登录。</div>
+   <div class="meta">设置管理员账号；新密码留空则不改密码。改后其它会话失效。</div><input id="adminuser" placeholder="管理员账号" autocomplete="username">
    <input id="oldpw" type="password" placeholder="旧密码" autocomplete="current-password">
-   <input id="newpw" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password">
+   <input id="newpw" type="password" placeholder="新密码（至少 8 位，留空不改）" autocomplete="new-password">
    <input id="newpw2" type="password" placeholder="再输入一次新密码" autocomplete="new-password">
-   <div class="acts"><button onclick="changePassword()">${icon('key',14)}修改密码</button></div></div></div>
+   <div class="acts"><button onclick="changePassword()">${icon('key',14)}保存账号与密码</button></div></div></div>
    <div class="acts" style="border:0">
    <button class="amber" onclick="saveSettings()">${icon('save',15)}保存设置</button>
    <button onclick="exportBackup()">${icon('download',15)}导出备份（设置+compose）</button></div>`;
-  loadTG(g);checkSelfUpdate(true);
+  loadTG(g);checkSelfUpdate(true);api('/api/auth/state').then(st=>{const el=$('#adminuser');if(el&&st.username)el.value=st.username}).catch(()=>{});
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
 let selfUpd=null;
 async function checkSelfUpdate(silent){const el=$('#selfupdstate');if(!el)return;
@@ -2171,13 +2172,13 @@ async function saveSettings(){if(!settings)return;
  try{settings=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});toast('设置已保存')}
  catch(e){toast(e.message,'err')}}
 async function changePassword(){const oldPw=$('#oldpw').value,newPw=$('#newpw').value;
- if(newPw.length<8){toast('新密码至少 8 位','err');return}
+ if(newPw&&newPw.length<8){toast('新密码至少 8 位','err');return}
  if(newPw!==$('#newpw2').value){toast('两次新密码不一致','err');return}
  if(!await confirmDlg('修改密码','确认修改管理员密码？其它已登录会话将全部失效。',{danger:true,confirmText:'修改'}))return;
  try{await api('/api/auth/change-password',{method:'POST',
-   body:JSON.stringify({old_password:oldPw,new_password:newPw})});
+   body:JSON.stringify({username:$('#adminuser').value.trim(),old_password:oldPw,new_password:newPw})});
   $('#oldpw').value=$('#newpw').value=$('#newpw2').value='';
-  toast('密码已修改，其它会话已失效')}
+  toast('管理员账号与密码已保存')}
  catch(e){toast(e.message,'err')}}
 async function exportBackup(){
  if(!await confirmDlg('导出备份','备份包含 settings.json 与各 compose 文件，<b>可能含 webhook 地址、环境变量密码等 secret</b>。确认导出并妥善保管？',

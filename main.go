@@ -33,7 +33,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.42"
+const version = "0.7.44"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -95,9 +95,10 @@ func env(k, d string) string {
 // ---------- auth ----------
 // authState：管理员认证状态（密码哈希、会话密钥等）
 type authState struct {
-	Salt   string `json:"salt"`
-	Hash   string `json:"hash"`
-	Secret string `json:"secret"`
+	Username string `json:"username,omitempty"`
+	Salt     string `json:"salt"`
+	Hash     string `json:"hash"`
+	Secret   string `json:"secret"`
 	// Epoch revokes sessions: logout / password change bump it,
 	// so previously issued cookies stop validating (P1-4).
 	Epoch int64 `json:"epoch,omitempty"`
@@ -1875,10 +1876,17 @@ func main() {
 		authMu.Lock()
 		needSetup := auth == nil
 		authMu.Unlock()
-		writeJSON(w, 200, map[string]any{"need_setup": needSetup, "authed": authed(r)})
+		authMu.Lock()
+		uname := ""
+		if auth != nil {
+			uname = auth.Username
+		}
+		authMu.Unlock()
+		writeJSON(w, 200, map[string]any{"need_setup": needSetup, "authed": authed(r), "username": uname})
 	})
 	mux.HandleFunc("POST /api/auth/setup", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			Username string `json:"username"`
 			Password string `json:"password"`
 		}
 		if !readJSON(w, r, &body) {
@@ -1894,7 +1902,11 @@ func main() {
 			writeJSON(w, 400, map[string]any{"error": "密码至少 8 位"})
 			return
 		}
-		a := &authState{Salt: randHex(16), Secret: randHex(32)}
+		body.Username = strings.TrimSpace(body.Username)
+		if body.Username == "" {
+			body.Username = "admin"
+		}
+		a := &authState{Username: body.Username, Salt: randHex(16), Secret: randHex(32)}
 		a.Hash = hashPw(a.Salt, body.Password)
 		if err := saveAuth(a); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
@@ -1924,20 +1936,21 @@ func main() {
 			return
 		}
 		var body struct {
+			Username string `json:"username"`
 			Password string `json:"password"`
 		}
 		if !readJSON(w, r, &body) {
 			return
 		}
 		authMu.Lock()
-		ok := auth != nil && subtle.ConstantTimeCompare(
+		ok := auth != nil && (auth.Username == "" || strings.TrimSpace(body.Username) == auth.Username) && subtle.ConstantTimeCompare(
 			[]byte(hashPw(auth.Salt, body.Password)), []byte(auth.Hash)) == 1
 		authMu.Unlock()
 		if !ok {
 			loginMu.Lock()
 			loginFails[ip] = append(loginFails[ip], now)
 			loginMu.Unlock()
-			writeJSON(w, 401, map[string]any{"error": "密码不对"})
+			writeJSON(w, 401, map[string]any{"error": "账号或密码不对"})
 			return
 		}
 		loginMu.Lock()
@@ -1961,13 +1974,14 @@ func main() {
 	})
 	mux.HandleFunc("POST /api/auth/change-password", requireAuth(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
+			Username    string `json:"username"`
 			OldPassword string `json:"old_password"`
 			NewPassword string `json:"new_password"`
 		}
 		if !readJSON(w, r, &body) {
 			return
 		}
-		if len(body.NewPassword) < 8 {
+		if body.NewPassword != "" && len(body.NewPassword) < 8 {
 			writeJSON(w, 400, map[string]any{"error": "新密码至少 8 位"})
 			return
 		}
@@ -1980,8 +1994,13 @@ func main() {
 		}
 		// Secret stays (TG/node token encryption derives from it);
 		// salt+hash rotate and every other session is revoked.
-		auth.Salt = randHex(16)
-		auth.Hash = hashPw(auth.Salt, body.NewPassword)
+		if u := strings.TrimSpace(body.Username); u != "" {
+			auth.Username = u
+		}
+		if body.NewPassword != "" {
+			auth.Salt = randHex(16)
+			auth.Hash = hashPw(auth.Salt, body.NewPassword)
+		}
 		auth.Epoch++
 		sessionEpoch.Store(auth.Epoch)
 		err := saveAuth(auth)
