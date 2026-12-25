@@ -70,6 +70,66 @@ func isProtectedPath(p string) bool {
 	return false
 }
 
+// resolveNodePath 解析符号链接（最深已存在祖先 + 剩余段）后复检
+// 禁止根目录。B10：原来只做词法校验，/tmp/x -> /proc 的链接可绕过
+// /proc /sys /dev 禁访，指向 /etc 的目录链接可绕过关键目录保护。
+// 失效符号链接祖先直接拒绝，不猜目标。
+func resolveNodePath(clean string) (string, error) {
+	ancestor := clean
+	rest := ""
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			break
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			break
+		}
+		rest = filepath.Join(filepath.Base(ancestor), rest)
+		ancestor = parent
+	}
+	resolved, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		if fi, lerr := os.Lstat(ancestor); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+			return "", errText("路径含失效符号链接，拒绝访问：" + clean)
+		}
+		resolved = ancestor
+	}
+	full := resolved
+	if rest != "" {
+		full = filepath.Join(resolved, rest)
+	}
+	for _, root := range fileBlockedRoots {
+		if full == root || strings.HasPrefix(full, root+"/") {
+			return "", errText("该系统目录不允许访问：" + root)
+		}
+	}
+	return full, nil
+}
+
+// cleanAndResolveNodePath：词法校验 + 符号链接解析复检，返回真实路径
+func cleanAndResolveNodePath(p string) (string, string, error) {
+	clean, err := cleanNodePath(p)
+	if err != nil {
+		return "", "", err
+	}
+	resolved, err := resolveNodePath(clean)
+	if err != nil {
+		return "", "", err
+	}
+	return clean, resolved, nil
+}
+
+// isProtectedResolved：真实路径是否系统关键目录本身
+func isProtectedResolved(resolved string) bool {
+	for _, root := range fileProtectedRoots {
+		if resolved == root {
+			return true
+		}
+	}
+	return false
+}
+
 // ---------- Agent 侧接口 ----------
 
 type nodeFileEntry struct {
@@ -84,7 +144,7 @@ type nodeFileEntry struct {
 
 // agentFilesList：GET /agent/files?path= 目录列表（目录在前，按名排序，上限 2000）
 func agentFilesList(w http.ResponseWriter, r *http.Request) {
-	dir, err := cleanNodePath(r.URL.Query().Get("path"))
+	dir, _, err := cleanAndResolveNodePath(r.URL.Query().Get("path"))
 	if err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
@@ -140,12 +200,12 @@ func agentFilesList(w http.ResponseWriter, r *http.Request) {
 
 // agentFilesDownload：GET /agent/files/download?path= 下载普通文件
 func agentFilesDownload(w http.ResponseWriter, r *http.Request) {
-	p, err := cleanNodePath(r.URL.Query().Get("path"))
+	p, resolved, err := cleanAndResolveNodePath(r.URL.Query().Get("path"))
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		writeJSON(w, 403, map[string]any{"error": err.Error()})
 		return
 	}
-	f, err := os.Open(p)
+	f, err := os.Open(resolved)
 	if err != nil {
 		writeJSON(w, 404, map[string]any{"error": "文件不存在或无权限：" + p})
 		return
@@ -172,70 +232,97 @@ const maxNodeUpload = 512 << 20 // 512MB
 
 // agentFilesUpload：POST /agent/files/upload?path=目录（multipart file 字段）
 // 同名已存在时拒绝覆盖（overwrite=1 才覆盖，系统关键路径永不覆盖）。
+// B10：流式 MultipartReader 直写目标临时文件——原来 ParseMultipartForm
+// 把大文件先落系统临时目录且从不 RemoveAll（临时文件泄漏），再拷贝
+// 一份到目标目录；现一份落盘、失败即删、残留超 1 小时自动清扫。
+// 目标目录先解析符号链接，指向关键/禁访目录的链接不能绕过保护。
 func agentFilesUpload(w http.ResponseWriter, r *http.Request) {
-	dir, err := cleanNodePath(r.URL.Query().Get("path"))
+	dir, resolvedDir, err := cleanAndResolveNodePath(r.URL.Query().Get("path"))
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		writeJSON(w, 403, map[string]any{"error": err.Error()})
 		return
 	}
-	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
+	if st, err := os.Stat(resolvedDir); err != nil || !st.IsDir() {
 		writeJSON(w, 400, map[string]any{"error": "目标目录不存在：" + dir})
 		return
 	}
+	sweepStaleUploadTemps(resolvedDir)
 	r.Body = http.MaxBytesReader(w, r.Body, maxNodeUpload+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeJSON(w, 400, map[string]any{"error": "上传解析失败（单文件上限 512MB）：" + err.Error()})
-		return
-	}
-	file, hdr, err := r.FormFile("file")
+	mr, err := r.MultipartReader()
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": "缺少上传文件"})
+		writeJSON(w, 400, map[string]any{"error": "上传解析失败（单文件上限 512MB）：请用 multipart 上传"})
 		return
 	}
-	defer file.Close()
-	name := filepath.Base(strings.TrimSpace(hdr.Filename))
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
-		writeJSON(w, 400, map[string]any{"error": "文件名不合法"})
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": "缺少上传文件"})
+			return
+		}
+		if part.FormName() != "file" {
+			_ = part.Close()
+			continue
+		}
+		name := filepath.Base(strings.TrimSpace(part.FileName()))
+		if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+			writeJSON(w, 400, map[string]any{"error": "文件名不合法"})
+			return
+		}
+		dst := filepath.Join(resolvedDir, name)
+		if isProtectedResolved(dst) {
+			writeJSON(w, 403, map[string]any{"error": "系统关键路径不允许覆盖：" + dst})
+			return
+		}
+		// 已存在的符号链接目标复检：指向关键/禁访路径不许覆盖
+		if lst, lerr := os.Lstat(dst); lerr == nil {
+			if lst.Mode()&os.ModeSymlink != 0 {
+				if tgt, rerr := resolveNodePath(dst); rerr != nil || isProtectedResolved(tgt) {
+					writeJSON(w, 403, map[string]any{"error": "目标是符号链接且指向受保护路径，拒绝覆盖：" + name})
+					return
+				}
+			}
+			if r.URL.Query().Get("overwrite") != "1" {
+				writeJSON(w, 409, map[string]any{"error": "同名文件已存在：" + name, "code": "exists"})
+				return
+			}
+		}
+		tmp, err := os.CreateTemp(resolvedDir, ".tesen-upload-*")
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "创建临时文件失败：" + err.Error()})
+			return
+		}
+		tmpName := tmp.Name()
+		committed := false
+		defer func() {
+			if !committed {
+				_ = os.Remove(tmpName)
+			}
+		}()
+		n, err := io.Copy(tmp, io.LimitReader(part, maxNodeUpload+1))
+		if err == nil && n > maxNodeUpload {
+			err = errText("文件超过 512MB 上限")
+		}
+		if cerr := tmp.Close(); err == nil {
+			err = cerr
+		}
+		if err != nil {
+			writeJSON(w, 400, map[string]any{"error": "上传失败：" + err.Error()})
+			return
+		}
+		_ = os.Chmod(tmpName, 0o644)
+		if err := os.Rename(tmpName, dst); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "落盘失败：" + err.Error()})
+			return
+		}
+		committed = true
+		writeJSON(w, 200, map[string]any{"ok": true, "path": filepath.Join(dir, name), "size": n})
 		return
 	}
-	dst := filepath.Join(dir, name)
-	if isProtectedPath(dst) {
-		writeJSON(w, 403, map[string]any{"error": "系统关键路径不允许覆盖：" + dst})
-		return
-	}
-	if _, err := os.Stat(dst); err == nil && r.URL.Query().Get("overwrite") != "1" {
-		writeJSON(w, 409, map[string]any{"error": "同名文件已存在：" + name, "code": "exists"})
-		return
-	}
-	tmp, err := os.CreateTemp(dir, ".tesen-upload-*")
-	if err != nil {
-		writeJSON(w, 500, map[string]any{"error": "创建临时文件失败：" + err.Error()})
-		return
-	}
-	tmpName := tmp.Name()
-	n, err := io.Copy(tmp, io.LimitReader(file, maxNodeUpload+1))
-	if err == nil && n > maxNodeUpload {
-		err = errText("文件超过 512MB 上限")
-	}
-	if cerr := tmp.Close(); err == nil {
-		err = cerr
-	}
-	if err != nil {
-		_ = os.Remove(tmpName)
-		writeJSON(w, 400, map[string]any{"error": "上传失败：" + err.Error()})
-		return
-	}
-	_ = os.Chmod(tmpName, 0o644)
-	if err := os.Rename(tmpName, dst); err != nil {
-		_ = os.Remove(tmpName)
-		writeJSON(w, 500, map[string]any{"error": "落盘失败：" + err.Error()})
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true, "path": dst, "size": n})
 }
 
 // agentFilesDelete：POST /agent/files/delete {path} 删除文件/目录（递归）
-// 系统关键目录本身拒绝删除。
+// 系统关键目录本身拒绝删除；符号链接只删链接本身（目标不受影响，
+// 失效链接也可删），非链接路径按真实路径复检关键目录（B10）。
 func agentFilesDelete(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Path string `json:"path"`
@@ -248,19 +335,32 @@ func agentFilesDelete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
-	if isProtectedPath(p) {
-		writeJSON(w, 403, map[string]any{"error": "系统关键目录不允许删除：" + p})
-		return
-	}
 	st, err := os.Lstat(p)
 	if err != nil {
 		writeJSON(w, 404, map[string]any{"error": "路径不存在：" + p})
 		return
 	}
+	if st.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(p); err != nil {
+			writeJSON(w, 500, map[string]any{"error": "删除失败：" + err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true, "path": p})
+		return
+	}
+	resolved, err := resolveNodePath(p)
+	if err != nil {
+		writeJSON(w, 403, map[string]any{"error": err.Error()})
+		return
+	}
+	if isProtectedResolved(resolved) {
+		writeJSON(w, 403, map[string]any{"error": "系统关键目录不允许删除：" + p})
+		return
+	}
 	if st.IsDir() {
-		err = os.RemoveAll(p)
+		err = os.RemoveAll(resolved)
 	} else {
-		err = os.Remove(p)
+		err = os.Remove(resolved)
 	}
 	if err != nil {
 		writeJSON(w, 500, map[string]any{"error": "删除失败：" + err.Error()})
@@ -277,16 +377,16 @@ func agentFilesMkdir(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &body) {
 		return
 	}
-	p, err := cleanNodePath(body.Path)
+	p, resolved, err := cleanAndResolveNodePath(body.Path)
 	if err != nil {
-		writeJSON(w, 400, map[string]any{"error": err.Error()})
+		writeJSON(w, 403, map[string]any{"error": err.Error()})
 		return
 	}
 	if _, err := os.Stat(p); err == nil {
 		writeJSON(w, 409, map[string]any{"error": "已存在：" + p})
 		return
 	}
-	if err := os.MkdirAll(p, 0o755); err != nil {
+	if err := os.MkdirAll(resolved, 0o755); err != nil {
 		writeJSON(w, 500, map[string]any{"error": "新建目录失败：" + err.Error()})
 		return
 	}

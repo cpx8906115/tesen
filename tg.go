@@ -136,12 +136,12 @@ func saveTGLocked() error {
 		return err
 	}
 	raw, _ := json.MarshalIndent(tgCfg, "", "  ")
-	return os.WriteFile(tgFile(), raw, 0o600)
+	return atomicWriteFile(tgFile(), raw, 0o600)
 }
 
 // loadTG：加载 TG 配置
 func loadTG() {
-	raw, err := os.ReadFile(tgFile())
+	raw, _, err := readStateFile(tgFile())
 	if err != nil {
 		return
 	}
@@ -1005,6 +1005,39 @@ func apiTG(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// tgBotFullInfo：Bot API 10.5+ getMe 返回类型（2026-11-22 自 User 拆出）。
+// 机器人专属能力字段只在此类型，消息发送者仍是 User 形状。
+type tgBotFullInfo struct {
+	ID                         int64    `json:"id"`
+	IsBot                      bool     `json:"is_bot"`
+	FirstName                  string   `json:"first_name"`
+	Username                   string   `json:"username"`
+	ActiveUsernames            []string `json:"active_usernames"`
+	CanJoinGroups              bool     `json:"can_join_groups"`
+	CanReadAllGroupMessages    bool     `json:"can_read_all_group_messages"`
+	SupportsGuestQueries       bool     `json:"supports_guest_queries"`
+	SupportsInlineQueries      bool     `json:"supports_inline_queries"`
+	InlineQueryPlaceholder     string   `json:"inline_query_placeholder"`
+	NeedsInlineQueryLocation   bool     `json:"needs_inline_query_location"`
+	CanConnectToBusiness       bool     `json:"can_connect_to_business"`
+	HasMainWebApp              bool     `json:"has_main_web_app"`
+	HasTopicsEnabled           bool     `json:"has_topics_enabled"`
+	AllowsUsersToCreateTopics  bool     `json:"allows_users_to_create_topics"`
+	HasTopicSidebar            bool     `json:"has_topic_sidebar"`
+	CanManageBots              bool     `json:"can_manage_bots"`
+	SupportsJoinRequestQueries bool     `json:"supports_join_request_queries"`
+}
+
+func (m tgBotFullInfo) primaryUsername() string {
+	if m.Username != "" {
+		return m.Username
+	}
+	if len(m.ActiveUsernames) > 0 {
+		return m.ActiveUsernames[0]
+	}
+	return ""
+}
+
 // apiTGToken：接口：保存/清除 TG 令牌（加密存储不回显）
 func apiTGToken(w http.ResponseWriter, r *http.Request) {
 	var body struct {
@@ -1039,9 +1072,7 @@ func apiTGToken(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
-	var me struct {
-		Username string `json:"username"`
-	}
+	var me tgBotFullInfo
 	if err := tgCallWith(ctx, token, "getMe", map[string]any{}, &me); err != nil {
 		writeJSON(w, 400, map[string]any{"error": "token 验证失败：" + err.Error()})
 		return
@@ -1052,9 +1083,9 @@ func apiTGToken(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tgMu.Lock()
-	sameBot := tgCfg.BotName == me.Username
+	sameBot := tgCfg.BotName == me.primaryUsername()
 	tgCfg.TokenEnc = enc
-	tgCfg.BotName = me.Username
+	tgCfg.BotName = me.primaryUsername()
 	if !sameBot {
 		tgCfg.ChatID, tgCfg.UserID, tgCfg.Username, tgCfg.Offset = 0, 0, "", 0
 	}
@@ -1067,7 +1098,7 @@ func apiTGToken(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": "落盘失败: " + err.Error()})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"ok": true, "bot_name": me.Username, "bound": bound})
+	writeJSON(w, 200, map[string]any{"ok": true, "bot_name": me.primaryUsername(), "bound": bound})
 }
 
 // apiTGBindCode：接口：生成 TG 绑定验证码

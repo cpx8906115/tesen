@@ -242,7 +242,7 @@ func runAgent() {
 	addr := env("ADDR", ":8420")
 	_, dockerOK := dockerProbe(context.Background())
 	log.Printf("Tesen agent %s listening %s (docker=%v sock %s)", version, addr, dockerOK, sockPath)
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+	srv := &http.Server{Addr: addr, Handler: secureHandler(mux), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 10 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	log.Fatal(srv.ListenAndServe())
 }
@@ -262,6 +262,14 @@ func apiAgentBin(w http.ResponseWriter, r *http.Request) {
 	if !agentBinName.MatchString(name) {
 		writeJSON(w, 404, map[string]any{"error": "未知二进制"})
 		return
+	}
+	// A2：版本不一致的托管二进制不下载，防止装上旧版
+	parts := strings.Split(name, "-")
+	if len(parts) == 3 {
+		if st := verifyAgentBin(parts[1], parts[2]); st.Present && !st.OK {
+			writeJSON(w, 503, map[string]any{"error": "托管 Agent 二进制与主程序版本不一致，已暂停下载，请重新部署完整镜像"})
+			return
+		}
 	}
 	path := filepath.Join(env("AGENT_BIN_DIR", "/opt/tesen-bin"), name)
 	if _, err := os.Stat(path); err != nil {
@@ -290,19 +298,23 @@ func apiAgentBin(w http.ResponseWriter, r *http.Request) {
 
 // apiAgentInstall：生成一键安装脚本（base 地址按请求 Host 填充）
 func apiAgentInstall(w http.ResponseWriter, r *http.Request) {
-	host := r.Host
-	// Host 是公网 IP 时脚本里改用域名，不露 IP
-	if h, port, err := net.SplitHostPort(host); err == nil && net.ParseIP(h) != nil {
-		host = "nas.899215.xyz:" + port
-	} else if net.ParseIP(host) != nil {
-		host = "nas.899215.xyz"
-	}
+	// 对外地址：设置里的公开地址优先，留空用请求 Host（不硬编码域名）
+	base := publicBaseURL(r)
+	host := strings.TrimPrefix(strings.TrimPrefix(base, "http://"), "https://")
 	if !regexp.MustCompile(`^[A-Za-z0-9.\-:\[\]]+$`).MatchString(host) {
-		writeJSON(w, 400, map[string]any{"error": "Host 无效"})
+		writeJSON(w, 400, map[string]any{"error": "Host 无效（可在设置里填公开地址）"})
 		return
 	}
-	script := strings.ReplaceAll(agentInstallScript, "__BASE__", "http://"+host)
+	if !agentBinsOK() {
+		writeJSON(w, 503, map[string]any{"error": agentBinWarning()})
+		return
+	}
+	script := strings.ReplaceAll(agentInstallScript, "__BASE__", base)
 	script = strings.ReplaceAll(script, "__VERSION__", version)
+	for _, s := range agentBinStatuses() {
+		ph := "__SHA_" + strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(s.Name, "tesen-"), "-", "_")) + "__"
+		script = strings.ReplaceAll(script, ph, s.SHA256)
+	}
 	w.Header().Set("Content-Type", "text/x-shellscript; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, script)
@@ -326,12 +338,22 @@ func pendingNodeFile() string { return filepath.Join(dataDir, "pending-node.json
 // apiAgentReport：安装脚本回传节点 IP/主机名/令牌（免登录，仅写建议）
 func apiAgentReport(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Token    string `json:"token"`
-		IP       string `json:"ip"`
-		Hostname string `json:"hostname"`
-		Docker   bool   `json:"docker"`
+		Token       string `json:"token"`
+		IP          string `json:"ip"`
+		Hostname    string `json:"hostname"`
+		Docker      bool   `json:"docker"`
+		InstallCode string `json:"install_code"`
+	}
+	// A6：限速 + 一次性安装码，未登录者不能再任意投毒覆盖待添加节点
+	if !reportRateOK(clientIP(r)) {
+		writeJSON(w, 429, map[string]any{"error": "回传过于频繁"})
+		return
 	}
 	if !readJSONLimit(w, r, &body, 4096) {
+		return
+	}
+	if !consumeInstallCode(body.InstallCode) {
+		writeJSON(w, 403, map[string]any{"error": "安装码无效或已使用，请在节点页重新复制安装命令"})
 		return
 	}
 	ip := net.ParseIP(strings.TrimSpace(body.IP))
@@ -363,7 +385,7 @@ func apiAgentReport(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
-	if err := os.WriteFile(pendingNodeFile(), raw, 0o600); err != nil {
+	if err := atomicWriteFile(pendingNodeFile(), raw, 0o600); err != nil {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
@@ -396,6 +418,16 @@ func apiPendingNode(w http.ResponseWriter, r *http.Request) {
 		"addr": pn.Addr, "name": pn.Name, "token": tok, "docker": pn.Docker, "ts": pn.TS}})
 }
 
+// apiInstallCode：签发一次性安装码（需登录，节点页生成安装命令时调用）
+func apiInstallCode(w http.ResponseWriter, r *http.Request) {
+	code, err := issueInstallCode()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, 200, map[string]any{"code": code, "expires_in": 7200})
+}
+
 const agentInstallScript = `#!/bin/sh
 # Tesen Agent 一键安装（免 Docker 二进制模式）v__VERSION__
 # 用法: curl -fsSL __BASE__/agent-bin/install.sh | sh -s -- <令牌> [docker]
@@ -403,7 +435,17 @@ const agentInstallScript = `#!/bin/sh
 set -eu
 TOKEN="${1:-}"
 WANT_DOCKER="${2:-}"
+INSTALL_CODE="${3:-}"
 BASE="__BASE__"
+# A2：下载后 SHA256 校验（哈希由主节点生成脚本时嵌入）
+verify_sha() {
+  _file="$1"; _want="$2"
+  if command -v sha256sum >/dev/null 2>&1; then _got="$(sha256sum "$_file" | awk '{print $1}')";
+  elif command -v shasum >/dev/null 2>&1; then _got="$(shasum -a 256 "$_file" | awk '{print $1}')";
+  else echo "无 sha256 校验工具，拒绝安装" >&2; exit 1; fi
+  if [ "$_got" != "$_want" ]; then echo "SHA256 校验失败，拒绝安装" >&2; rm -f "$_file"; exit 1; fi
+  echo "SHA256 校验通过"
+}
 if [ -z "$TOKEN" ]; then echo "用法: install.sh <令牌> [docker]" >&2; exit 1; fi
 if [ "$(id -u)" != "0" ]; then echo "请用 root 运行" >&2; exit 1; fi
 case "$(uname -m)" in
@@ -411,14 +453,17 @@ case "$(uname -m)" in
   aarch64|arm64) ARCH=arm64 ;;
   *) echo "不支持的架构: $(uname -m)" >&2; exit 1 ;;
 esac
+case "$ARCH" in amd64) SHA_LINUX="__SHA_LINUX_AMD64__"; SHA_DARWIN="__SHA_DARWIN_AMD64__";; *) SHA_LINUX="__SHA_LINUX_ARM64__"; SHA_DARWIN="__SHA_DARWIN_ARM64__";; esac
 echo "下载 Tesen Agent ($ARCH) ..."
 curl -fsSL "$BASE/agent-bin/tesen-linux-$ARCH" -o /usr/local/bin/tesen-agent.tmp
+verify_sha /usr/local/bin/tesen-agent.tmp "$SHA_LINUX"
 chmod +x /usr/local/bin/tesen-agent.tmp
 mv /usr/local/bin/tesen-agent.tmp /usr/local/bin/tesen-agent
 if [ "$(uname -s)" = "Darwin" ]; then
   echo "下载 Tesen Agent for Mac ($ARCH) ..."
   mkdir -p /usr/local/bin /usr/local/etc
   curl -fsSL "$BASE/agent-bin/tesen-darwin-$ARCH" -o /usr/local/bin/tesen-agent.tmp
+  verify_sha /usr/local/bin/tesen-agent.tmp "$SHA_DARWIN"
   chmod +x /usr/local/bin/tesen-agent.tmp
   mv /usr/local/bin/tesen-agent.tmp /usr/local/bin/tesen-agent
   umask 077
@@ -456,7 +501,7 @@ EOF
   PUBIP="$(curl -fsS -m 5 https://api.ipify.org 2>/dev/null || true)"
   HOSTNAME_V="$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
   if [ -n "$PUBIP" ]; then
-    curl -fsS -m 5 -X POST "$BASE/agent-bin/report" -H 'Content-Type: application/json' -d "{\"token\":\"$TOKEN\",\"ip\":\"$PUBIP\",\"hostname\":\"$HOSTNAME_V\",\"docker\":false}" >/dev/null 2>&1 || true
+    curl -fsS -m 5 -X POST "$BASE/agent-bin/report" -H 'Content-Type: application/json' -d "{\"token\":\"$TOKEN\",\"ip\":\"$PUBIP\",\"hostname\":\"$HOSTNAME_V\",\"docker\":false,\"install_code\":\"$INSTALL_CODE\"}" >/dev/null 2>&1 || true
     echo "完成：节点地址 http://$PUBIP:8420（已回传主节点）"
   fi
   exit 0
@@ -526,7 +571,7 @@ case "$PUBIP" in *[!0-9a-fA-F.:]*|"") PUBIP="$(hostname -I 2>/dev/null | awk '{p
 HOSTNAME_V="$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-' | cut -c1-64)"
 if [ -n "$PUBIP" ]; then
   curl -fsS -m 5 -X POST "$BASE/agent-bin/report" -H 'Content-Type: application/json' \
-    -d "{\"token\":\"$TOKEN\",\"ip\":\"$PUBIP\",\"hostname\":\"$HOSTNAME_V\",\"docker\":$DOCKER_OK}" >/dev/null 2>&1 || true
+    -d "{\"token\":\"$TOKEN\",\"ip\":\"$PUBIP\",\"hostname\":\"$HOSTNAME_V\",\"docker\":$DOCKER_OK,\"install_code\":\"$INSTALL_CODE\"}" >/dev/null 2>&1 || true
   echo "完成：节点地址 http://$PUBIP:8420（已回传主节点，添加节点页会自动填好地址/名称/令牌，点「添加并验证」即可）"
 else
   echo "完成：回 Tesen 添加节点，地址 http://本机IP:8420"
@@ -733,7 +778,7 @@ func localMetaFile() string { return filepath.Join(dataDir, "local-node.json") }
 
 // loadLocalMeta：加载本机节点计费信息
 func loadLocalMeta() {
-	raw, err := os.ReadFile(localMetaFile())
+	raw, _, err := readStateFile(localMetaFile())
 	if err != nil {
 		return
 	}
@@ -755,7 +800,7 @@ func saveLocalMetaLocked() error {
 		return err
 	}
 	raw, _ := json.MarshalIndent(localMeta, "", "  ")
-	return os.WriteFile(localMetaFile(), raw, 0o600)
+	return atomicWriteFile(localMetaFile(), raw, 0o600)
 }
 
 // ---------- network traffic ----------
@@ -834,7 +879,7 @@ func loadMonthLocked() {
 	}
 	monthLoaded = true
 	monthData = map[string]*monthTraffic{}
-	if raw, err := os.ReadFile(monthTrafficFile()); err == nil {
+	if raw, _, err := readStateFile(monthTrafficFile()); err == nil {
 		_ = json.Unmarshal(raw, &monthData)
 	}
 }
@@ -848,7 +893,7 @@ func saveMonthLocked(force bool) {
 		return
 	}
 	raw, _ := json.MarshalIndent(monthData, "", "  ")
-	if os.WriteFile(monthTrafficFile(), raw, 0o600) == nil {
+	if atomicWriteFile(monthTrafficFile(), raw, 0o600) == nil {
 		monthLastSave = time.Now()
 	}
 }
@@ -928,7 +973,7 @@ func loadDayLocked() {
 	}
 	dayLoaded = true
 	dayData = map[string]map[string]*dayTraffic{}
-	if raw, err := os.ReadFile(dayTrafficFile()); err == nil {
+	if raw, _, err := readStateFile(dayTrafficFile()); err == nil {
 		_ = json.Unmarshal(raw, &dayData)
 	}
 }
@@ -941,7 +986,7 @@ func saveDayLocked(force bool) {
 		return
 	}
 	raw, _ := json.Marshal(dayData)
-	if os.WriteFile(dayTrafficFile(), raw, 0o600) == nil {
+	if atomicWriteFile(dayTrafficFile(), raw, 0o600) == nil {
 		daySaveAt = time.Now()
 	}
 }
@@ -1124,7 +1169,7 @@ func monthlyTrafficLoop() {
 		lm := localMetaSnapshot()
 		name := lm.Name
 		if name == "" {
-			name = "本机节点（FNAS）"
+			name = "本机节点"
 		}
 		checkTrafficQuota("local", name, lm.TrafficQuotaGB)
 		nodesMu.Lock()
@@ -1169,7 +1214,7 @@ func nodesFile() string { return filepath.Join(dataDir, "nodes.json") }
 // loadNodes：加载远程节点列表
 func loadNodes() {
 	loadLocalMeta()
-	raw, err := os.ReadFile(nodesFile())
+	raw, _, err := readStateFile(nodesFile())
 	if err != nil {
 		return
 	}
@@ -1184,7 +1229,7 @@ func saveNodesLocked() error {
 		return err
 	}
 	raw, _ := json.MarshalIndent(nodes, "", "  ")
-	return os.WriteFile(nodesFile(), raw, 0o600)
+	return atomicWriteFile(nodesFile(), raw, 0o600)
 }
 
 // findNode：按 ID 查远程节点
@@ -1299,6 +1344,7 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nodesMu.Unlock()
+		auditOK("node.add", n.Name)
 		writeJSON(w, 200, map[string]any{"ok": true, "id": n.ID})
 		return
 	}
@@ -1354,7 +1400,8 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 	if t := localTrafficOut(); t != nil {
 		local["traffic"] = t
 	}
-	writeJSON(w, 200, map[string]any{"nodes": results, "local": local, "version": version})
+	writeJSON(w, 200, map[string]any{"nodes": results, "local": local, "version": version,
+		"agent_bin_ok": agentBinsOK(), "agent_bin_warning": agentBinWarning()})
 }
 
 // ---------- node meta edit / renew / expiry reminder ----------
@@ -1561,7 +1608,11 @@ func checkExpiry() {
 	}
 	var targets []target
 	lm := localMetaSnapshot()
-	targets = append(targets, target{"本机节点（FNAS）", lm, func(key string) {
+	localName := lm.Name
+	if localName == "" {
+		localName = "本机节点"
+	}
+	targets = append(targets, target{localName, lm, func(key string) {
 		localMetaMu.Lock()
 		defer localMetaMu.Unlock()
 		prev := localMeta.LastExpireNotify
@@ -1629,6 +1680,7 @@ func apiNodeDelete(w http.ResponseWriter, r *http.Request) {
 			delete(monthData, "node:"+id)
 			saveMonthLocked(true)
 			monthMu.Unlock()
+			auditOK("node.delete", removed.Name)
 			writeJSON(w, 200, map[string]any{"ok": true})
 			return
 		}
@@ -1671,9 +1723,11 @@ func apiNodeContainerAction(w http.ResponseWriter, r *http.Request) {
 	code, raw, err := nodeCall(r.Context(), n, "POST",
 		"/agent/containers/"+r.PathValue("cid")+"/"+action)
 	if err != nil || code >= 300 {
+		auditFail("node.container."+action, n.Name+"/"+r.PathValue("cid"), fmt.Errorf("远程操作失败 %d", code))
 		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("远程操作失败 %d %s", code, strings.TrimSpace(string(raw)))})
 		return
 	}
+	auditOK("node.container."+action, n.Name+"/"+r.PathValue("cid"))
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	_, _ = w.Write(raw)
 }
@@ -1725,8 +1779,14 @@ func apiContainerBatch(w http.ResponseWriter, r *http.Request) {
 		} else {
 			rr.OK = true
 		}
+		if rr.OK {
+			auditOK("container."+body.Action, rr.Name)
+		} else {
+			auditFail("container."+body.Action, rr.Name, fmt.Errorf("%s", rr.Err))
+		}
 		results = append(results, rr)
 	}
+	clearPerfCaches()
 	writeJSON(w, 200, map[string]any{"results": results})
 }
 
@@ -1815,7 +1875,18 @@ func apiPorts(w http.ResponseWriter, r *http.Request) {
 }
 
 // apiDiskRank：接口：磁盘占用排行（镜像/容器/卷/目录）
+// B9：结果缓存 60 秒（?refresh=1 强制重算）；目录遍历全局上限
+// 20 万文件、WalkDir 不跟随符号链接，降低内存/CPU 峰值。
 func apiDiskRank(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("refresh") != "1" {
+		perfMu.Lock()
+		cached, at := diskRankCache, diskRankAt
+		perfMu.Unlock()
+		if cached != nil && time.Since(at) < 60*time.Second {
+			writeJSON(w, 200, cached)
+			return
+		}
+	}
 	ctx := r.Context()
 	var df struct {
 		Images []struct {
@@ -1877,18 +1948,20 @@ func apiDiskRank(w http.ResponseWriter, r *http.Request) {
 	// stack subdir sizes (bounded walk; escaping symlinks skipped)
 	var dirs []item
 	if entries, err := os.ReadDir(stackDir); err == nil {
+		seen := 0 // 全局遍历上限（原来每目录 20 万，多目录叠加峰值高）
 		for _, e := range entries {
-			if fi, err := e.Info(); err != nil || !fi.IsDir() {
+			if !e.IsDir() {
 				continue
 			}
 			if _, err := safeStackPath(e.Name()); err != nil {
 				continue
 			}
 			var total int64
-			seen := 0
-			_ = filepath.Walk(filepath.Join(stackDir, e.Name()), func(_ string, fi os.FileInfo, err error) error {
-				if err == nil && fi != nil && !fi.IsDir() {
-					total += fi.Size()
+			_ = filepath.WalkDir(filepath.Join(stackDir, e.Name()), func(_ string, de os.DirEntry, err error) error {
+				if err == nil && de != nil && de.Type().IsRegular() {
+					if fi, ierr := de.Info(); ierr == nil {
+						total += fi.Size()
+					}
 				}
 				seen++
 				if seen > 200000 {
@@ -1897,12 +1970,20 @@ func apiDiskRank(w http.ResponseWriter, r *http.Request) {
 				return nil
 			})
 			dirs = append(dirs, item{e.Name(), total})
+			if seen > 200000 {
+				break
+			}
 		}
 	}
-	writeJSON(w, 200, map[string]any{
+	outRank := map[string]any{
 		"images": rank(imgs), "containers_rw": rank(conts),
 		"volumes": rank(vols), "stack_dirs": rank(dirs),
-	})
+		"cached_at": time.Now().Unix(),
+	}
+	perfMu.Lock()
+	diskRankCache, diskRankAt = outRank, time.Now()
+	perfMu.Unlock()
+	writeJSON(w, 200, outRank)
 }
 
 // ---------- resource alerts + health patrol ----------
@@ -2010,105 +2091,146 @@ func hostCPUPercent() (float64, bool) {
 	return 100 * (1 - float64(dIdle)/float64(dTotal)), true
 }
 
-// hostCPUAlert：整机 CPU 告警（持续 >守线-1 预警、>守线+2 紧急）
-func hostCPUAlert() {
-	pct, ok := hostCPUPercent()
-	if !ok {
-		return
-	}
-	guard := cpuGuardPct()
-	if alertSustainedDur("hostcpu:crit", pct > guard+2, time.Minute) {
-		alertOnceCooldown("hostcpu:crit",
-			fmt.Sprintf("🚨 Tesen 紧急告警：整机 CPU %.1f%% 持续超 %.0f%%（守线 %.0f%%），请立即降载", pct, guard+2, guard),
-			30*time.Minute)
-	} else if alertSustained("hostcpu:warn", pct > guard-1) {
-		alertOnce("hostcpu:warn",
-			fmt.Sprintf("⚠ Tesen 整机告警：整机 CPU %.1f%% 持续 3 分钟超 %.0f%%（守线 %.0f%%）", pct, guard-1, guard))
-	}
-}
-
 // alertLoop：资源告警+健康巡检后台循环（每分钟）
+// B1：整机守线与容器告警开关独立；容器启动后 30 分钟观察期降级
+// 汇总；告警带运行时长/峰值/整机 CPU；恢复发通知；另含节点离线、
+// 磁盘、Docker 健康告警。
 func alertLoop() {
 	for {
 		time.Sleep(60 * time.Second)
 		setMu.Lock()
 		s := settings
 		setMu.Unlock()
-		if !s.AlertEnabled {
+		hostOn, contOn := hostAlertOn(s), containerAlertOn(s)
+		if !hostOn && !contOn {
 			alertMu.Lock()
 			alertOver = map[string]time.Time{}
 			alertMu.Unlock()
 			continue
 		}
-		hostCPUAlert() // 整机 CPU 告警（守线-1 预警 / 守线+2 紧急）
+		// 整机采样每分钟一次（容器告警文案也要整机 CPU 上下文）
+		hostPct := lastHostCPU()
+		if pct, ok := hostCPUPercent(); ok {
+			hostPct = pct
+			lastHostCPUPct.Store(pct)
+			if hostOn {
+				hostCPUAlertWith(pct)
+			}
+		}
+		if !contOn {
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 		var list []containerListItem
 		if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &list); err != nil {
+			dockerHealthNote(err)
 			cancel()
+			nodeOfflineCheck()
+			diskAlertCheck(s)
 			continue
 		}
+		dockerHealthNote(nil)
+		seenNames := map[string]bool{}
 		for _, c := range list {
 			name := containerName(c)
+			seenNames[name] = true
 			health := ""
 			var cpuLimit float64 // cores, 0 = unlimited
 			var memLimitCfg int64
+			var startedAt time.Time
 			if ci, _, err := inspect(ctx, c.ID); err == nil {
 				if ci.State.Health != nil {
 					health = ci.State.Health.Status
 				}
 				cpuLimit = float64(ci.HostConfig.NanoCpus) / 1e9
 				memLimitCfg = ci.HostConfig.Memory
+				startedAt, _ = time.Parse(time.RFC3339Nano, ci.State.StartedAt)
 			}
 			stateKey := c.State + "/" + health
 			alertMu.Lock()
 			healthWas[name] = stateKey
+			wasHealthAlerted := healthAlerted[name]
 			alertMu.Unlock()
-			// Bad state alerts even on first sight; the 2h
-			// cooldown in alertOnce prevents spam (P2-10).
-			if c.State == "dead" || c.State == "restarting" || health == "unhealthy" {
+			bad := c.State == "dead" || c.State == "restarting" || health == "unhealthy"
+			if bad {
+				alertMu.Lock()
+				healthAlerted[name] = stateKey
+				alertMu.Unlock()
+				up := ""
+				if !startedAt.IsZero() {
+					up = fmt.Sprintf("，已运行 %s", fmtUptime(time.Since(startedAt)))
+				}
 				alertOnce("health:"+name+stateKey,
-					fmt.Sprintf("⚠ Tesen 健康巡检：容器 %s 状态 %s（健康 %s）", name, c.State, health))
+					fmt.Sprintf("⚠ Tesen 健康巡检：容器 %s 状态 %s（健康 %s）%s，整机 CPU %.1f%%", name, c.State, health, up, hostPct))
+			} else if wasHealthAlerted != "" && c.State == "running" {
+				alertMu.Lock()
+				delete(healthAlerted, name)
+				alertMu.Unlock()
+				if hasAlertChannel() {
+					alertNotify(fmt.Sprintf("✅ Tesen 健康恢复：容器 %s 状态 %s（健康 %s）", name, c.State, health))
+				}
 			}
 			if c.State != "running" {
 				alertClearOver(name)
+				episodeForget(name)
 				continue
 			}
 			cpu, memUsed, memLimitHost, _, _, _, _ := containerStats(ctx, c.ID)
-			// CPU%口径：占容器上限的比例；无上限按单核（cpu 本身
-			// 即单核百分比，100% = 1 核）(P2-10).
-			if s.AlertCPUPct <= 0 {
-				alertSustained("cpu:"+name, false)
+			eff, basis := cpu, "单核口径（无上限）"
+			if cpuLimit > 0 {
+				eff = cpu / cpuLimit
+				basis = fmt.Sprintf("上限 %.2f 核", cpuLimit)
 			}
-			if s.AlertCPUPct > 0 {
-				eff, basis := cpu, "单核口径（无上限）"
-				if cpuLimit > 0 {
-					eff = cpu / cpuLimit
-					basis = fmt.Sprintf("上限 %.2f 核", cpuLimit)
-				}
-				if alertSustained("cpu:"+name, eff > s.AlertCPUPct) {
-					alertOnce("cpu:"+name,
-						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s CPU %.1f%%（%s，实际 %.1f%%）持续 3 分钟超过阈值 %.0f%%",
-							name, eff, basis, cpu, s.AlertCPUPct))
-				}
-			}
-			// 内存%口径：按容器 limit；无 limit 按宿主机总量。
 			memLimit := uint64(memLimitCfg)
 			memBasis := "容器 limit"
 			if memLimit == 0 {
 				memLimit = memLimitHost
 				memBasis = "宿主机总量（无 limit）"
 			}
+			memPct := 0.0
+			if memLimit > 0 {
+				memPct = float64(memUsed) / float64(memLimit) * 100
+			}
+			sustainedCPU := false
+			if s.AlertCPUPct > 0 {
+				sustainedCPU = alertSustained("cpu:"+name, eff > s.AlertCPUPct)
+			} else {
+				alertSustained("cpu:"+name, false)
+			}
+			sustainedMem := false
 			if s.AlertMemPct > 0 && memLimit > 0 {
-				pct := float64(memUsed) / float64(memLimit) * 100
-				if alertSustained("mem:"+name, pct > s.AlertMemPct) {
-					alertOnce("mem:"+name,
-						fmt.Sprintf("⚠ Tesen 资源告警：容器 %s 内存 %.1f%%（%s）持续 3 分钟超过阈值 %.0f%%",
-							name, pct, memBasis, s.AlertMemPct))
-				}
+				sustainedMem = alertSustained("mem:"+name, memPct > s.AlertMemPct)
 			} else {
 				alertSustained("mem:"+name, false)
 			}
+			ep := episodeObserve(name, startedAt, time.Now(), eff, memPct, hostPct,
+				s.AlertCPUPct, s.AlertMemPct, sustainedCPU, sustainedMem)
+			if hasAlertChannel() {
+				for _, m := range ep.Msgs {
+					alertNotify(m)
+				}
+			}
+			if sustainedCPU && !ep.SuppressCPU {
+				alertOnce("cpu:"+name,
+					fmt.Sprintf("⚠ Tesen 资源告警：容器 %s CPU %.1f%%（%s，实际 %.1f%%）持续 3 分钟超过阈值 %.0f%%%s",
+						name, eff, basis, cpu, s.AlertCPUPct, alertContextText(ep, hostPct)))
+			}
+			if sustainedMem && !ep.SuppressMem {
+				alertOnce("mem:"+name,
+					fmt.Sprintf("⚠ Tesen 资源告警：容器 %s 内存 %.1f%%（%s）持续 3 分钟超过阈值 %.0f%%%s",
+						name, memPct, memBasis, s.AlertMemPct, alertContextText(ep, hostPct)))
+			}
 		}
+		// 容器已删除：清观察/健康状态
+		episodeMu.Lock()
+		for name := range episodes {
+			if !seenNames[name] {
+				delete(episodes, name)
+			}
+		}
+		episodeMu.Unlock()
 		cancel()
+		nodeOfflineCheck()
+		diskAlertCheck(s)
 	}
 }

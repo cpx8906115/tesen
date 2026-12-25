@@ -25,8 +25,8 @@ const selfGHCRImage = "ghcr.io/cpx8906115/tesen"
 
 var selfUpdating atomic.Bool
 
-// ghcrLatestVersion：查 GHCR 标签列表，返回最高 x.y.z 版本
-func ghcrLatestVersion(ctx context.Context) (string, error) {
+// ghcrLatestVersionFetch：查 GHCR 标签列表，返回最高 x.y.z 版本（缓存见 bgroup.go）
+func ghcrLatestVersionFetch(ctx context.Context) (string, error) {
 	tokReq, _ := http.NewRequestWithContext(ctx, "GET",
 		"https://ghcr.io/token?service=ghcr.io&scope=repository:cpx8906115/tesen:pull", nil)
 	resp, err := registryClient.Do(tokReq)
@@ -88,7 +88,7 @@ func isVersionTag(t string) bool {
 
 // apiSelfUpdateCheck：检查 GHCR 最新版
 func apiSelfUpdateCheck(w http.ResponseWriter, r *http.Request) {
-	latest, err := ghcrLatestVersion(r.Context())
+	latest, err := ghcrLatestVersionMode(r.Context(), r.URL.Query().Get("refresh") == "1")
 	if err != nil {
 		writeJSON(w, 502, map[string]any{"error": "检查失败: " + err.Error(), "current": version})
 		return
@@ -201,6 +201,11 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("检查最新版失败: %w", err)
 	}
+	// A3：force 只许同版重装，绝不降级（GHCR 落后本地时覆盖
+	// tesen:latest 会把新版换回旧版）
+	if versionNewer(version, latest) {
+		return "", fmt.Errorf("GHCR 最新版 %s 低于当前 %s，拒绝降级更新", latest, version)
+	}
 	if !force && !versionNewer(latest, version) {
 		return "", fmt.Errorf("已是最新版 %s", version)
 	}
@@ -253,7 +258,7 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(selfPlanFile(), raw, 0o600); err != nil {
+	if err := atomicWriteFile(selfPlanFile(), raw, 0o600); err != nil {
 		return "", err
 	}
 	helperName := "tesen-selfupdate-" + strconv.FormatInt(time.Now().Unix(), 10)
@@ -264,6 +269,9 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 		"HostConfig": map[string]any{
 			"AutoRemove": true,
 			"Binds":      []string{sockSrc + ":/var/run/docker.sock", dataSrc + ":/data"},
+			// A3：helper 与 tesen 同帽，不突破整机 CPU 预算
+			"NanoCpus": int64(40000000), // 0.04 核
+			"Memory":   int64(128 << 20),
 		},
 	}
 	var created struct {
@@ -289,9 +297,11 @@ func apiSelfUpdate(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body)
 	latest, err := startSelfUpdate(r.Context(), body.Force)
 	if err != nil {
+		auditFail("self.update", selfName, err)
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
+	auditOK("self.update", selfName+" -> "+latest)
 	writeJSON(w, 200, map[string]any{"ok": true, "current": version, "target": latest,
 		"message": "更新已启动，容器重建中，约 10 秒后刷新页面"})
 }
@@ -311,7 +321,7 @@ func runSelfUpdateHelper() {
 	result := func(ok bool, msg string) {
 		b, _ := json.Marshal(map[string]any{"ok": ok, "message": msg,
 			"target": plan.TargetVersion, "time": time.Now().Unix()})
-		_ = os.WriteFile(selfResultFile(), b, 0o600)
+		_ = atomicWriteFile(selfResultFile(), b, 0o600)
 		_ = os.Remove(selfPlanFile())
 	}
 	rollback := func(msg string, newID string) {
@@ -459,9 +469,11 @@ func selfAutoUpdateLoop() {
 				_ = saveSettingsLocked()
 				setMu.Unlock()
 				if _, err := startSelfUpdate(ctx, false); err != nil {
+					auditFail("self.update", selfName+"（自动）", err)
 					log.Printf("self auto-update: %v", err)
 					notify("Tesen 自更新失败: " + err.Error())
 				} else {
+					auditOK("self.update", selfName+"（自动） -> "+latest)
 					notify("Tesen 正在自更新到 " + latest)
 					cancel()
 					return // 容器即将重建

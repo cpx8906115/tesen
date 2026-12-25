@@ -9,7 +9,7 @@ func TestCPULimitGuardValidate(t *testing.T) {
 	}
 	s.CPULimitGuardPct = 100
 	if err := validateSettings(&s); err != nil || s.CPULimitGuardPct != 100 {
-		t.Fatalf("jio guard=%v err=%v", s.CPULimitGuardPct, err)
+		t.Fatalf("guard100=%v err=%v", s.CPULimitGuardPct, err)
 	}
 	s.CPULimitGuardPct = 1001
 	if err := validateSettings(&s); err == nil {

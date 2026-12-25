@@ -94,7 +94,7 @@ func agentUpdateStartupCheck() {
 		return
 	}
 	raw, _ = json.Marshal(m)
-	_ = os.WriteFile(markerPath(exe), raw, 0o600)
+	_ = atomicWriteFile(markerPath(exe), raw, 0o600)
 	// 健康运行 8 秒后清标记，确认更新成功
 	go func() {
 		time.Sleep(8 * time.Second)
@@ -168,10 +168,10 @@ func agentSelfUpdate(base, wantVersion, wantSHA string) error {
 	// 备份旧版（回滚用），写待确认标记，原子替换
 	bak := exe + ".bak"
 	if raw, err := os.ReadFile(exe); err == nil {
-		_ = os.WriteFile(bak, raw, 0o755)
+		_ = atomicWriteFile(bak, raw, 0o755)
 	}
 	marker, _ := json.Marshal(updateMarker{Target: wantVersion, TS: time.Now().Unix()})
-	_ = os.WriteFile(markerPath(exe), marker, 0o600)
+	_ = atomicWriteFile(markerPath(exe), marker, 0o600)
 	if err := os.Rename(tmp, exe); err != nil {
 		_ = os.Remove(tmp)
 		_ = os.Remove(markerPath(exe))
@@ -286,29 +286,35 @@ func agentBinSHAOS(goos, arch string) (string, error) {
 // apiAgentVersion：主节点版本+各架构二进制哈希（Agent 自检用，免登录：
 // 只有版本号与哈希，无密钥）
 func apiAgentVersion(w http.ResponseWriter, r *http.Request) {
+	// A2：只公布版本校验通过的二进制哈希；不一致的不公布，
+	// Agent 自检拿不到 sha 就不会更新，避免 D4 式自检失败循环。
 	shas := map[string]string{}
-	for _, arch := range []string{"amd64", "arm64"} {
-		if s, err := agentBinSHA(arch); err == nil {
-			shas[arch] = s
-			shas["linux-"+arch] = s
+	statuses := agentBinStatuses()
+	for _, s := range statuses {
+		if !s.OK {
+			continue
 		}
-		if s, err := agentBinSHAOS("darwin", arch); err == nil {
-			shas["darwin-"+arch] = s
+		key := strings.TrimPrefix(s.Name, "tesen-")
+		shas[key] = s.SHA256
+		if strings.HasPrefix(key, "linux-") {
+			shas[strings.TrimPrefix(key, "linux-")] = s.SHA256
 		}
 	}
-	writeJSON(w, 200, map[string]any{"version": version, "sha256": shas})
+	writeJSON(w, 200, map[string]any{"version": version, "sha256": shas,
+		"agent_bin_ok": agentBinsOK(), "agent_bins": statuses,
+		"warning": agentBinWarning()})
 }
 
-// updateBase：Agent 回连主节点下载新版的地址
-func updateBase() string {
-	if v := strings.TrimRight(os.Getenv("AGENT_UPDATE_BASE"), "/"); v != "" {
-		return v
+// updateBase：Agent 回连主节点下载新版的地址（环境变量 >
+// 设置公开地址；都未设置返回 ""，后台自动更新据此跳过）
+func updateBase() string { return publicBaseURL(nil) }
+
+// pushNodeUpdate：向远程 Agent 推送更新到主节点版本。
+// base 为 Agent 回连主节点的地址（公开地址/请求 Host）。
+func pushNodeUpdate(n node, base string) error {
+	if base == "" {
+		return fmt.Errorf("未设置公开地址：请在设置里填「公开地址」（域名:端口），Agent 才能回连下载新版")
 	}
-	return "http://nas.899215.xyz:8420"
-}
-
-// pushNodeUpdate：向远程 Agent 推送更新到主节点版本
-func pushNodeUpdate(n node) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	code, raw, err := nodeCall(ctx, n, "GET", "/agent/status")
 	cancel()
@@ -332,12 +338,15 @@ func pushNodeUpdate(n node) error {
 	if goos != "darwin" {
 		goos = "linux"
 	}
+	if st := verifyAgentBin(goos, arch); !st.OK {
+		return fmt.Errorf("托管 Agent 二进制 %s 与主程序 v%s 不一致（%s），已暂停推送，请重新部署完整镜像", st.Name, version, st.Detail)
+	}
 	sha, err := agentBinSHAOS(goos, arch)
 	if err != nil {
 		return fmt.Errorf("主节点未打包 %s 二进制", arch)
 	}
 	body, _ := json.Marshal(map[string]any{
-		"base": updateBase(), "version": version, "sha256": sha})
+		"base": base, "version": version, "sha256": sha})
 	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
 	code, raw, err = nodeCallBody(ctx, n, "POST", "/agent/update", body)
@@ -367,10 +376,12 @@ func apiNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 404, map[string]any{"error": "节点不存在"})
 		return
 	}
-	if err := pushNodeUpdate(n); err != nil {
+	if err := pushNodeUpdate(n, publicBaseURL(r)); err != nil {
+		auditFail("node.update", n.Name, err)
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
+	auditOK("node.update", n.Name)
 	writeJSON(w, 200, map[string]any{"ok": true, "version": version})
 }
 
@@ -386,9 +397,20 @@ var (
 func nodeAutoUpdateLoop() {
 	time.Sleep(time.Minute)
 	for {
+		if updateBase() == "" {
+			// 未设置公开地址：Agent 无从回连，静默跳过自动推送
+			// （手动更新走请求 Host 不受影响）
+			time.Sleep(10 * time.Minute)
+			continue
+		}
 		nodesMu.Lock()
 		snapshot := append([]node(nil), nodes...)
 		nodesMu.Unlock()
+		if !agentBinsOK() {
+			// A2：托管二进制不一致时暂停全部推送（启动日志+节点页已告警）
+			time.Sleep(10 * time.Minute)
+			continue
+		}
 		for _, n := range snapshot {
 			if !n.autoUpdateOn() {
 				continue
@@ -415,7 +437,7 @@ func nodeAutoUpdateLoop() {
 			}
 			nodeUpdAttempt[key] = time.Now()
 			nodeUpdMu.Unlock()
-			err = pushNodeUpdate(n)
+			err = pushNodeUpdate(n, updateBase())
 			// 等 Agent 重启后确认版本
 			confirmed := false
 			if err == nil {

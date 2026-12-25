@@ -33,7 +33,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.44"
+const version = "0.7.47"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -124,8 +124,13 @@ func authFile() string { return filepath.Join(dataDir, "auth.json") }
 
 // loadAuth：启动时加载认证数据
 func loadAuth() {
-	raw, err := os.ReadFile(authFile())
+	raw, recovered, err := readStateFile(authFile())
 	if err != nil {
+		if _, serr := os.Stat(authFile()); serr == nil {
+			// 文件在但主/.bak 都坏：拒绝 setup，防接管（A1）
+			authCorrupt = true
+			log.Printf("⚠ auth.json 损坏且无有效备份，已锁定 setup，请人工修复 %s 后重启", authFile())
+		}
 		return
 	}
 	var a authState
@@ -133,7 +138,13 @@ func loadAuth() {
 		auth = &a
 		sessionEpoch.Store(a.Epoch)
 		authSecret.Store(a.Secret)
+		if recovered {
+			_ = saveAuth(&a) // 把恢复的内容写回主文件
+		}
+		return
 	}
+	authCorrupt = true
+	log.Printf("⚠ auth.json 内容无效，已锁定 setup，请人工修复 %s 后重启", authFile())
 }
 
 // saveAuth：保存认证数据到磁盘
@@ -142,7 +153,7 @@ func saveAuth(a *authState) error {
 		return err
 	}
 	raw, _ := json.Marshal(a)
-	return os.WriteFile(authFile(), raw, 0o600)
+	return atomicWriteFile(authFile(), raw, 0o600)
 }
 
 // hashPw：用盐值哈希管理员密码
@@ -162,12 +173,47 @@ func randHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
-// sessionToken：生成登录会话令牌
+// sessionTTL：登录会话有效期（服务端强制过期，B10）。
+// 旧版令牌无过期时间、复制走的 Cookie 永久有效；新版令牌
+// v2.<expUnix>.<hmac>，过期即失效，临近过期自动续期（滑动）。
+const sessionTTL = 30 * 24 * time.Hour
+
+// sessionToken：生成带过期时间的登录会话令牌
 func sessionToken() string {
+	return sessionTokenAt(time.Now().Add(sessionTTL))
+}
+
+func sessionTokenAt(exp time.Time) string {
 	secret, _ := authSecret.Load().(string)
 	mac := hmac.New(sha256.New, []byte(secret))
-	fmt.Fprintf(mac, "session:%d", sessionEpoch.Load())
-	return hex.EncodeToString(mac.Sum(nil))
+	fmt.Fprintf(mac, "session:%d:%d", sessionEpoch.Load(), exp.Unix())
+	return fmt.Sprintf("v2.%d.%s", exp.Unix(), hex.EncodeToString(mac.Sum(nil)))
+}
+
+// sessionExpiry：校验会话令牌并返回过期时间（无效/过期返回 ok=false）
+func sessionExpiry(r *http.Request) (time.Time, bool) {
+	c, err := r.Cookie("td_session")
+	if err != nil || c.Value == "" {
+		return time.Time{}, false
+	}
+	parts := strings.Split(c.Value, ".")
+	if len(parts) != 3 || parts[0] != "v2" {
+		return time.Time{}, false // 旧版无过期令牌一律失效，需重新登录
+	}
+	expUnix, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	exp := time.Unix(expUnix, 0)
+	now := time.Now()
+	if !exp.After(now) || exp.After(now.Add(sessionTTL+time.Hour)) {
+		return time.Time{}, false
+	}
+	want := sessionTokenAt(exp)
+	if subtle.ConstantTimeCompare([]byte(c.Value), []byte(want)) != 1 {
+		return time.Time{}, false
+	}
+	return exp, true
 }
 
 // authed：判断请求是否已登录
@@ -178,11 +224,15 @@ func authed(r *http.Request) bool {
 	if !ready {
 		return false
 	}
-	c, err := r.Cookie("td_session")
-	if err != nil || c.Value == "" {
-		return false
+	_, ok := sessionExpiry(r)
+	return ok
+}
+
+// refreshSessionIfNeeded：会话剩余不足 7 天时滑动续期
+func refreshSessionIfNeeded(w http.ResponseWriter, r *http.Request) {
+	if exp, ok := sessionExpiry(r); ok && time.Until(exp) < 7*24*time.Hour {
+		setSession(w)
 	}
-	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(sessionToken())) == 1
 }
 
 // revokeSessions bumps the epoch and persists it; old cookies die.
@@ -231,6 +281,7 @@ func requireAuth(fn http.HandlerFunc) http.HandlerFunc {
 			writeJSON(w, 401, map[string]any{"error": "未登录"})
 			return
 		}
+		refreshSessionIfNeeded(w, r)
 		fn(w, r)
 	}
 }
@@ -282,6 +333,7 @@ var registryClient = &http.Client{Timeout: 30 * time.Second}
 
 // dockerDo：通过 Unix 套接字调用 Docker API
 func dockerDo(ctx context.Context, method, path string, body io.Reader) (int, []byte, error) {
+	dockerCallCount.Add(1)
 	if _, ok := ctx.Deadline(); !ok {
 		// Bound every Docker call; image pulls get the long leash.
 		var cancel context.CancelFunc
@@ -494,17 +546,20 @@ func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, me
 }
 
 // apiContainers：接口：容器列表（含占用与 CPU 上限合计）
+// B9：原来每容器 inspect+image inspect+stats 共 3N 次 Docker 调用；
+// 现 inspect 缓存 30 秒、stats 缓存 5 秒、镜像本地判定一次查全
+// （缓存 30 秒）、NCPU 缓存 5 分钟。响应带 docker_calls/cache_hits
+// 便于核对。容器变更操作会 clearPerfCaches 立即失效。
 func apiContainers(w http.ResponseWriter, r *http.Request) {
+	callsBefore := dockerCallCount.Load()
 	ctx := r.Context()
 	var list []containerListItem
 	if err := dockerJSON(ctx, "GET", "/containers/json?all=1", nil, &list); err != nil {
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
-	var info struct {
-		NCPU int `json:"NCPU"`
-	}
-	_ = dockerJSON(ctx, "GET", "/info", nil, &info)
+	ncpu := cachedNCPU(ctx)
+	localImgs := localImageMap(ctx)
 	type out struct {
 		ID          string   `json:"id"`
 		Name        string   `json:"name"`
@@ -529,6 +584,7 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 	results := make([]out, len(list))
 	var wg sync.WaitGroup
 	var totalNano int64
+	var cacheHits int64
 	var mu sync.Mutex
 	sem := make(chan struct{}, 6) // bound Docker fan-out (0.04 CPU cap)
 	for i, c := range list {
@@ -547,8 +603,6 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 					if p.IP != "" && p.IP != "0.0.0.0" && p.IP != "::" {
 						s = p.IP + ":" + s
 					}
-					// Dedupe by display string: IPv4+IPv6 wildcard
-					// bindings render identically (18080 twice).
 					if seen[s] {
 						continue
 					}
@@ -557,25 +611,31 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			sort.Strings(o.Ports)
-			if ci, _, err := inspect(ctx, c.ID); err == nil {
-				o.StartedAt = ci.State.StartedAt
-				if ci.State.Health != nil {
-					o.Health = ci.State.Health.Status
-				}
-				o.CPULimit = float64(ci.HostConfig.NanoCpus) / 1e9
-				o.MemLimit = uint64(ci.HostConfig.Memory)
+			ie, hit := cachedInspectInfo(ctx, c.ID, c.State)
+			if hit {
 				mu.Lock()
-				totalNano += ci.HostConfig.NanoCpus
+				cacheHits++
 				mu.Unlock()
 			}
-			var img struct {
-				RepoDigests []string `json:"RepoDigests"`
-			}
-			if err := dockerJSON(ctx, "GET", "/images/"+c.Image+"/json", nil, &img); err == nil {
-				o.LocalImage = len(img.RepoDigests) == 0
+			o.StartedAt = ie.startedAt
+			o.Health = ie.health
+			o.CPULimit = float64(ie.nanoCpus) / 1e9
+			o.MemLimit = uint64(ie.memLimit)
+			mu.Lock()
+			totalNano += ie.nanoCpus
+			mu.Unlock()
+			if localImgs != nil {
+				o.LocalImage = localImgs[c.ImageID]
 			}
 			if c.State == "running" {
-				o.CPUPct, o.MemUsed, o.MemLimitEff, o.NetRx, o.NetTx, o.BlkRead, o.BlkWrite = containerStats(ctx, c.ID)
+				se, hit := cachedContainerStats(ctx, c.ID)
+				if hit {
+					mu.Lock()
+					cacheHits++
+					mu.Unlock()
+				}
+				o.CPUPct, o.MemUsed, o.MemLimitEff = se.cpu, se.memUsed, se.memLimit
+				o.NetRx, o.NetTx, o.BlkRead, o.BlkWrite = se.netRx, se.netTx, se.blkRead, se.blkWrite
 			}
 			results[i] = o
 		}(i, c)
@@ -584,14 +644,16 @@ func apiContainers(w http.ResponseWriter, r *http.Request) {
 	sort.Slice(results, func(i, j int) bool { return results[i].Name < results[j].Name })
 	totalCores := float64(totalNano) / 1e9
 	pct := 0.0
-	if info.NCPU > 0 {
-		pct = totalCores / float64(info.NCPU) * 100
+	if ncpu > 0 {
+		pct = totalCores / float64(ncpu) * 100
 	}
 	writeJSON(w, 200, map[string]any{
-		"containers": results, "ncpu": info.NCPU,
+		"containers": results, "ncpu": ncpu,
 		"cpu_limit_total": totalCores, "cpu_limit_pct": pct,
 		"cpu_limit_guard_pct": cpuGuardPct(),
 		"over_limit":          pct > cpuGuardPct(),
+		"docker_calls":        dockerCallCount.Load() - callsBefore,
+		"cache_hits":          cacheHits,
 	})
 }
 
@@ -616,13 +678,17 @@ func apiContainerAction(w http.ResponseWriter, r *http.Request) {
 	}
 	code, raw, err := dockerDo(ctx, "POST", path, nil)
 	if err != nil {
+		auditFail("container."+action, name, err)
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
 	if code >= 300 && code != 304 {
+		auditFail("container."+action, name, fmt.Errorf("%s", strings.TrimSpace(string(raw))))
 		writeJSON(w, 502, map[string]any{"error": strings.TrimSpace(string(raw))})
 		return
 	}
+	auditOK("container."+action, name)
+	clearPerfCaches()
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name, "action": action})
 }
 
@@ -789,6 +855,9 @@ func readLogFileTail(ci *containerInspect, tailN int) ([]logLine, bool) {
 }
 
 // readJSONLogTail 读单个 json-file 日志尾部最多 n 行，解析为带时间戳前缀的段。
+// B9：从文件尾部按 256KB 块倒读，数够 n 行即停——原来整读尾部 16MB
+// 再 Split 全量，tail=500 时内存峰值数十 MB；现只载入所需尾段
+// （单行超长时上限仍 16MB，防无换行巨文件）。
 func readJSONLogTail(path string, n int) []logLine {
 	f, err := os.Open(path)
 	if err != nil {
@@ -800,15 +869,33 @@ func readJSONLogTail(path string, n int) []logLine {
 		return nil
 	}
 	const maxRead = 16 << 20
-	start := int64(0)
-	if fi.Size() > maxRead {
-		start = fi.Size() - maxRead
+	const chunk = 256 << 10
+	size := fi.Size()
+	start := size
+	newlines := 0
+	var blocks [][]byte // 倒序块
+	for start > 0 && newlines <= n && size-start < maxRead {
+		read := int64(chunk)
+		if read > start {
+			read = start
+		}
+		if size-(start-read) > maxRead {
+			read = maxRead - (size - start)
+		}
+		start -= read
+		buf := make([]byte, read)
+		if _, err := f.ReadAt(buf, start); err != nil && len(buf) == 0 {
+			break
+		}
+		newlines += bytes.Count(buf, []byte{'\n'})
+		blocks = append(blocks, buf)
 	}
-	buf := make([]byte, fi.Size()-start)
-	if _, err := f.ReadAt(buf, start); err != nil && len(buf) == 0 {
-		return nil
+	// 按序拼尾段（仅所需部分）
+	var tail bytes.Buffer
+	for i := len(blocks) - 1; i >= 0; i-- {
+		tail.Write(blocks[i])
 	}
-	text := string(buf)
+	text := tail.String()
 	if start > 0 { // 丢弃可能被截断的首行
 		if i := strings.IndexByte(text, '\n'); i >= 0 {
 			text = text[i+1:]
@@ -975,8 +1062,96 @@ func networkHasUserSubnet(ctx context.Context, name string) bool {
 // accepts a single endpoint reliably), start, remove old.
 // Every step verifies the Docker status code; rollback failures
 // are reported as such, never as success (P1-5).
-// apiContainerRecreate：接口：拉取新镜像并按原参数重建容器，失败自动回滚
+// apiContainerRecreate：同步重建（自动更新/TG 内部调用），单容器锁防并发
 func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
+	ci, _, err := inspect(r.Context(), r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	name := strings.TrimPrefix(ci.Name, "/")
+	lk := recreateLock(name)
+	if !lk.TryLock() {
+		writeJSON(w, 409, map[string]any{"error": name + " 重建进行中"})
+		return
+	}
+	defer lk.Unlock()
+	recreateLocked(w, r, name)
+}
+
+// apiContainerRecreateAsync：A5 手动重建改后台任务，不绑浏览器请求；
+// 手机断网/关页面不影响，进度走 /api/update-progress 轮询。
+func apiContainerRecreateAsync(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	ci, _, err := inspect(r.Context(), id)
+	if err != nil {
+		writeJSON(w, 502, map[string]any{"error": err.Error()})
+		return
+	}
+	name := strings.TrimPrefix(ci.Name, "/")
+	if name == selfName {
+		apiContainerRecreate(w, r) // 自身走 helper 自更新（已是后台）
+		return
+	}
+	lk := recreateLock(name)
+	if !lk.TryLock() {
+		writeJSON(w, 409, map[string]any{"error": name + " 重建进行中"})
+		return
+	}
+	setProgress(name, name, "准备重建", name, 1, false, "")
+	go func() {
+		defer lk.Unlock()
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, "POST", "/api/containers/"+id+"/recreate", nil)
+		req.SetPathValue("id", id)
+		rec := &fakeRW{header: http.Header{}}
+		recreateLocked(rec, req, name)
+		if rec.code >= 300 {
+			var e struct {
+				Error string `json:"error"`
+			}
+			_ = json.Unmarshal(rec.body.Bytes(), &e)
+			setProgress(name, name, "重建失败", e.Error, 100, true, e.Error)
+			log.Printf("recreate %s failed: %s", name, e.Error)
+		}
+	}()
+	writeJSON(w, 202, map[string]any{"ok": true, "started": true, "name": name,
+		"message": "重建已在后台启动，断网/关页面不影响"})
+}
+
+// recreateLocked：重建入口（审计包装）：结果按响应码记审计
+func recreateLocked(w http.ResponseWriter, r *http.Request, name string) {
+	rec := &fakeRW{header: http.Header{}}
+	recreateLockedInner(rec, r)
+	action := "container.rebuild"
+	if name == selfName {
+		action = "self.update"
+	}
+	if rec.code >= 200 && rec.code < 300 {
+		auditOK(action, name)
+	} else {
+		var e struct {
+			Error string `json:"error"`
+		}
+		_ = json.Unmarshal(rec.body.Bytes(), &e)
+		auditFail(action, name, fmt.Errorf("%s", e.Error))
+	}
+	for k, vs := range rec.header {
+		for _, v := range vs {
+			w.Header().Add(k, v)
+		}
+	}
+	code := rec.code
+	if code == 0 {
+		code = 200
+	}
+	w.WriteHeader(code)
+	_, _ = w.Write(rec.body.Bytes())
+}
+
+// recreateLockedInner：拉取新镜像并按原参数重建容器，失败自动回滚（调用方持锁）
+func recreateLockedInner(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	ctx := r.Context()
 	ci, full, err := inspect(ctx, id)
@@ -1032,8 +1207,13 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 	}
 	// rollback restores the old container; returns "" on success or
 	// a description of what failed (old name kept for manual rescue).
+	newID := ""
 	rollback := func(msg string) {
 		setProgress(name, name, "更新失败，正在回滚", msg, 90, false, "")
+		if newID != "" {
+			_, _, _ = dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(newID)+"?force=1", nil)
+			newID = ""
+		}
 		var fails []string
 		if code, raw, err := dockerDo(ctx, "POST", "/containers/"+url.PathEscape(id)+"/rename?name="+url.QueryEscape(name), nil); err != nil || code >= 300 {
 			fails = append(fails, fmt.Sprintf("改回原名失败 %d %s", code, strings.TrimSpace(string(raw))))
@@ -1150,6 +1330,7 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 		rollback("创建失败: " + err.Error())
 		return
 	}
+	newID = created.ID
 	for _, ne := range nets[min(1, len(nets)):] {
 		body := map[string]any{"Container": created.ID, "EndpointConfig": ne.ep}
 		connErr := dockerJSON(ctx, "POST", "/networks/"+url.PathEscape(ne.name)+"/connect", body, nil)
@@ -1172,13 +1353,57 @@ func apiContainerRecreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	// A5：新容器健康观察 30 秒（运行中+healthcheck 不 unhealthy+
+	// 未反复重启）才删旧容器；观察失败回滚旧容器。
+	if wasRunning {
+		setProgress(name, name, "健康观察", "观察新容器 30 秒", 96, false, "")
+		if err := observeContainerHealthy(ctx, created.ID, 30*time.Second); err != nil {
+			rollback("新容器健康观察失败: " + err.Error())
+			return
+		}
+	}
 	out := map[string]any{"ok": true, "name": name, "image": image}
 	if code, raw, err := dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(id)+"?force=1", nil); err != nil || code >= 300 {
 		out["warning"] = fmt.Sprintf("新容器已就绪，但旧容器 %s 删除失败 %d %s，请手动删除",
 			oldName, code, strings.TrimSpace(string(raw)))
 	}
 	setProgress(name, name, "更新完成", name, 100, true, "")
+	clearPerfCaches()
 	writeJSON(w, 200, out)
+}
+
+// observeContainerHealthy：观察期内容器须持续运行、healthcheck
+// 不得 unhealthy、RestartCount 不得增加。
+func observeContainerHealthy(ctx context.Context, id string, dur time.Duration) error {
+	deadline := time.Now().Add(dur)
+	restarts := -1
+	for {
+		ci, full, err := inspect(ctx, id)
+		if err != nil {
+			return err
+		}
+		if !ci.State.Running {
+			return fmt.Errorf("容器已退出（%s）", ci.State.Status)
+		}
+		if ci.State.Health != nil && ci.State.Health.Status == "unhealthy" {
+			return fmt.Errorf("healthcheck unhealthy")
+		}
+		if rc, ok := full["RestartCount"].(float64); ok {
+			if restarts < 0 {
+				restarts = int(rc)
+			} else if int(rc) > restarts {
+				return fmt.Errorf("容器反复重启")
+			}
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(2 * time.Second):
+		}
+	}
 }
 
 // splitImageRef：拆分镜像引用为仓库/镜像名/标签
@@ -1477,8 +1702,8 @@ func apiImageDelete(w http.ResponseWriter, r *http.Request) {
 }
 
 // remoteDigest queries the registry manifest digest for a ref.
-// remoteDigest：查远程镜像摘要（判断是否有更新）
-func remoteDigest(ctx context.Context, ref string) (string, error) {
+// remoteDigestFetch：查远程镜像摘要（判断是否有更新，缓存见 bgroup.go）
+func remoteDigestFetch(ctx context.Context, ref string) (string, error) {
 	registry, repo, tag := splitImageRef(ref)
 	manifestURL := "https://" + registry + "/v2/" + repo + "/manifests/" + tag
 	do := func(token string) (*http.Response, error) {
@@ -1573,6 +1798,13 @@ func fetchRegistryToken(ctx context.Context, challenge string) (string, error) {
 
 // apiCheckUpdates：接口：检查全部容器镜像是否有更新
 func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
+	// 可选 {refresh:true} 跳过远程 digest 缓存强制重查（B9）
+	var reqBody struct {
+		Refresh bool `json:"refresh"`
+	}
+	if r.Body != nil {
+		_ = json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&reqBody)
+	}
 	ctx := r.Context()
 	var imgs []imageItem
 	if err := dockerJSON(ctx, "GET", "/images/json?all=0", nil, &imgs); err != nil {
@@ -1618,7 +1850,7 @@ func apiCheckUpdates(w http.ResponseWriter, r *http.Request) {
 			}
 			cctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 			defer cancel()
-			remote, err := remoteDigest(cctx, ref)
+			remote, err := remoteDigestMode(cctx, ref, reqBody.Refresh)
 			if err != nil {
 				results[i] = result{ref, "unknown", "远程查询失败: " + err.Error()}
 				return
@@ -1658,11 +1890,22 @@ func apiPull(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	setProgress(body.Image, body.Image, "拉取完成", body.Image, 100, true, "")
+	clearPerfCaches()
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
-// apiSystemDF：接口：Docker 磁盘占用汇总
+// apiSystemDF：接口：Docker 磁盘占用汇总（B9：结果缓存 30 秒，
+// /system/df 本身是 Docker 侧重活；清理后 clearPerfCaches 失效）
 func apiSystemDF(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Query().Get("refresh") != "1" {
+		perfMu.Lock()
+		cached, at := systemDFCache, systemDFAt
+		perfMu.Unlock()
+		if cached != nil && time.Since(at) < 30*time.Second {
+			writeJSON(w, 200, cached)
+			return
+		}
+	}
 	ctx := r.Context()
 	var df struct {
 		Images []struct {
@@ -1714,12 +1957,16 @@ func apiSystemDF(w http.ResponseWriter, r *http.Request) {
 			cacheReclaim += c.Size
 		}
 	}
-	writeJSON(w, 200, map[string]any{
+	outDF := map[string]any{
 		"dangling_images": danglingCount, "dangling_images_size": danglingSize,
 		"unused_tagged": unusedTagged, "unused_tagged_size": unusedTaggedSize,
 		"unused_images": danglingCount + len(unusedTagged), "unused_images_size": danglingSize + unusedTaggedSize,
 		"build_cache_size": cacheSize, "build_cache_reclaimable": cacheReclaim,
-	})
+	}
+	perfMu.Lock()
+	systemDFCache, systemDFAt = outDF, time.Now()
+	perfMu.Unlock()
+	writeJSON(w, 200, outDF)
 }
 
 // apiPrune：接口：清理无标签/未使用镜像（勾选才删）
@@ -1837,6 +2084,7 @@ func apiPrune(w http.ResponseWriter, r *http.Request) {
 		_ = json.Unmarshal(raw, &res)
 		out["cache_reclaimed"] = res.SpaceReclaimed
 	}
+	clearPerfCaches()
 	writeJSON(w, 200, out)
 }
 
@@ -1858,6 +2106,7 @@ func main() {
 		return
 	}
 	loadAuth()
+	checkAgentBinsStartup()
 	loadNodes()
 	loadSettings()
 	loadTG()
@@ -1870,19 +2119,24 @@ func main() {
 	go tgPollLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "service": "tesen"})
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "service": "tesen", "agent_bin_ok": agentBinsOK()})
 	})
 	mux.HandleFunc("GET /api/auth/state", func(w http.ResponseWriter, r *http.Request) {
 		authMu.Lock()
 		needSetup := auth == nil
 		authMu.Unlock()
-		authMu.Lock()
+		// B10：未登录不回显管理员账号（防账号枚举）
+		isAuthed := authed(r)
 		uname := ""
-		if auth != nil {
-			uname = auth.Username
+		if isAuthed {
+			refreshSessionIfNeeded(w, r)
+			authMu.Lock()
+			if auth != nil {
+				uname = auth.Username
+			}
+			authMu.Unlock()
 		}
-		authMu.Unlock()
-		writeJSON(w, 200, map[string]any{"need_setup": needSetup, "authed": authed(r), "username": uname})
+		writeJSON(w, 200, map[string]any{"need_setup": needSetup && !authCorrupt, "authed": isAuthed, "username": uname, "auth_corrupt": authCorrupt})
 	})
 	mux.HandleFunc("POST /api/auth/setup", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -1894,6 +2148,10 @@ func main() {
 		}
 		authMu.Lock()
 		defer authMu.Unlock()
+		if authCorrupt {
+			writeJSON(w, 500, map[string]any{"error": "auth.json 损坏，已锁定初始化，请人工修复数据文件后重启"})
+			return
+		}
 		if auth != nil {
 			writeJSON(w, 409, map[string]any{"error": "已设置过密码"})
 			return
@@ -2017,7 +2275,7 @@ func main() {
 	mux.HandleFunc("POST /api/containers/{id}/{action}", requireAuth(apiContainerAction))
 	mux.HandleFunc("GET /api/containers/{id}/logs", requireAuth(apiContainerLogs))
 	mux.HandleFunc("POST /api/containers/{id}/logs/clear", requireAuth(apiContainerLogsClear))
-	mux.HandleFunc("POST /api/containers/{id}/recreate", requireAuth(apiContainerRecreate))
+	mux.HandleFunc("POST /api/containers/{id}/recreate", requireAuth(apiContainerRecreateAsync))
 	mux.HandleFunc("GET /api/images", requireAuth(apiImages))
 	mux.HandleFunc("POST /api/images/check-updates", requireAuth(apiCheckUpdates))
 	mux.HandleFunc("POST /api/images/pull", requireAuth(apiPull))
@@ -2040,6 +2298,8 @@ func main() {
 	mux.HandleFunc("DELETE /api/containers/{id}", requireAuth(apiContainerDelete))
 	mux.HandleFunc("GET /api/containers/{id}/inspect", requireAuth(apiContainerInspect))
 	mux.HandleFunc("GET /api/backup", requireAuth(apiBackup))
+	mux.HandleFunc("POST /api/backup/import", requireAuth(apiBackupImport))
+	mux.HandleFunc("GET /api/audit", requireAuth(apiAudit))
 	mux.HandleFunc("POST /api/prune", requireAuth(apiPrune))
 	mux.HandleFunc("GET /api/tg", requireAuth(apiTG))
 	mux.HandleFunc("POST /api/tg/token", requireAuth(apiTGToken))
@@ -2051,6 +2311,7 @@ func main() {
 	mux.HandleFunc("POST /agent-bin/report", apiAgentReport)
 	mux.HandleFunc("GET /agent-bin/version", apiAgentVersion)
 	mux.HandleFunc("GET /api/nodes/pending", requireAuth(apiPendingNode))
+	mux.HandleFunc("POST /api/nodes/install-code", requireAuth(apiInstallCode))
 	mux.HandleFunc("DELETE /api/nodes/pending", requireAuth(apiPendingNode))
 	mux.HandleFunc("GET /api/nodes", requireAuth(apiNodes))
 	mux.HandleFunc("POST /api/nodes", requireAuth(apiNodes))
@@ -2072,15 +2333,12 @@ func main() {
 	mux.HandleFunc("POST /api/containers/{id}/exec", requireAuth(apiContainerExec))
 	mux.HandleFunc("GET /api/ports", requireAuth(apiPorts))
 	mux.HandleFunc("GET /api/disk-rank", requireAuth(apiDiskRank))
-	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Cache-Control", "no-store, no-cache, must-revalidate")
-		_, _ = io.WriteString(w, indexHTML)
-	})
+	mux.HandleFunc("POST /api/alerts/test", requireAuth(apiAlertTest))
+	mux.HandleFunc("GET /{$}", serveIndex)
 
 	addr := env("ADDR", ":8420")
 	log.Printf("Tesen %s listening %s (sock %s)", version, addr, sockPath)
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second,
+	srv := &http.Server{Addr: addr, Handler: secureHandler(mux), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 10 * time.Minute, IdleTimeout: 120 * time.Second, MaxHeaderBytes: 1 << 20}
 	log.Fatal(srv.ListenAndServe())
 }

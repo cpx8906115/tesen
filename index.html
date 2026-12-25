@@ -659,6 +659,13 @@ border-radius:7px;padding:1px 6px;word-break:break-all}
  .rings{max-width:640px}
 }
 @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+.dirtyhint{display:none;color:var(--warn);font-size:13px;margin:8px 0}
+.dirtyhint.on{display:block}
+.auditlist{font-size:13px}
+.auditrow{display:flex;gap:8px;padding:7px 0;border-bottom:1px solid var(--line);align-items:baseline;flex-wrap:wrap}
+.auditrow .at{color:var(--mut);white-space:nowrap;font-variant-numeric:tabular-nums}
+.auditrow .aa{font-weight:600}
+.auditrow .ad{color:var(--mut);word-break:break-all}
 .updbar{height:10px;border-radius:6px;background:var(--border,#3333);overflow:hidden;margin:10px 0}.updbar i{display:block;height:100%;background:linear-gradient(90deg,#3b82f6,#22c55e);transition:width .4s}
 </style></head><body>
 <!-- 应用根节点：全部页面由此渲染 -->
@@ -726,7 +733,18 @@ function applyTheme(t){const dark=t==='dark'||(t==='auto'&&matchMedia('(prefers-
  document.documentElement.dataset.theme=dark?'dark':'light';
  const b=$('#themebtn');if(b)b.innerHTML=icon(dark?'sun':'moon',19)}
 applyTheme(localStorage.getItem('td-theme')||'auto');
-async function api(path,opt={}){const r=await fetch(path,{headers:{'Content-Type':'application/json'},...opt});
+async function api(path,opt={}){const{timeoutMs=15000,signal:extSignal,...rest}=opt;
+ const ctl=new AbortController();let timedOut=false;
+ const tm=setTimeout(()=>{timedOut=true;ctl.abort()},timeoutMs);
+ const onExt=()=>ctl.abort();
+ if(extSignal){if(extSignal.aborted)ctl.abort();else extSignal.addEventListener('abort',onExt,{once:true})}
+ let r;
+ try{r=await fetch(path,{headers:{'Content-Type':'application/json','X-Tesen-Request':'1'},...rest,signal:ctl.signal})}
+ catch(e){clearTimeout(tm);if(extSignal)extSignal.removeEventListener('abort',onExt);
+  if(timedOut)throw new Error('请求超时（'+Math.round(timeoutMs/1000)+' 秒）：'+path+'，服务可能繁忙或网络不通，请稍后重试');
+  if(e&&e.name==='AbortError')throw e;
+  throw new Error('网络错误：无法连接服务器（'+(e&&e.message||e)+'），请检查网络后重试')}
+ clearTimeout(tm);if(extSignal)extSignal.removeEventListener('abort',onExt);
  const d=await r.json().catch(()=>({}));
  if(!r.ok){const e=new Error(d.error||('HTTP '+r.status));e.status=r.status;e.code=d.code;throw e}return d}
 function toast(m,kind=''){const t=document.createElement('div');t.className='toast '+kind;
@@ -748,16 +766,25 @@ const skel=(n=3)=>Array.from({length:n},()=>'<div class="skel"><div class="sl" s
 const emptyHTML=(ic,text)=>`<div class="empty"><div class="eic">${icon(ic,34)}</div>${esc(text)}</div>`;
 const pageHead=(ic,title,sub,acts='')=>`<div class="phead"><div><div class="pt"><span class="pic">${icon(ic,20)}</span>${esc(title)}</div>${sub?`<div class="ps">${esc(sub)}</div>`:''}</div>${acts?`<div class="pa">${acts}</div>`:''}</div>`;
 const validHTTP=u=>/^https?:\/\/[^\s]+$/i.test(String(u||'').trim());
-/* ---------- 自研模态框（替代原生弹窗） ---------- */
-let modalResolve=null;
-function closeModal(val){const r=$('#modal-root');r.classList.remove('on');r.innerHTML='';
- document.removeEventListener('keydown',modalKeys);
- if(modalResolve){const f=modalResolve;modalResolve=null;f(val)}}
+/* ---------- 自研模态框（替代原生弹窗，带队列防重叠） ---------- */
+let modalResolve=null,modalOpen=false;const modalQueue=[];
+function modalIsOpen(){return modalOpen||$('#modal-root')?.classList.contains('on')}
+function requestModal(render){const entry={render,cancelled:false};
+ if(!modalOpen){modalOpen=true;document.addEventListener('keydown',modalKeys);render()}
+ else modalQueue.push(entry);
+ return entry}
+function closeModal(val){if(!modalOpen)return;const r=$('#modal-root');r.classList.remove('on');r.innerHTML='';
+ modalOpen=false;
+ if(modalResolve){const f=modalResolve;modalResolve=null;f(val)}
+ const next=modalQueue.find(e=>!e.cancelled);
+ if(next){modalQueue.splice(modalQueue.indexOf(next),1);
+  setTimeout(()=>{if(!modalOpen){modalOpen=true;document.addEventListener('keydown',modalKeys);next.render()}else modalQueue.unshift(next)},0)}
+ else document.removeEventListener('keydown',modalKeys)}
 function modalKeys(e){if(e.key==='Escape')closeModal(null);
  if(e.key==='Enter'&&e.target.id==='modal-input'){e.preventDefault();modalConfirm()}}
 function modalConfirm(){const inp=$('#modal-input');closeModal(inp?inp.value:true)}
 function showModal({title,body='',danger=false,confirmText='确认',cancelText='取消',input=null,icon:ic}={}){
- return new Promise(res=>{modalResolve=res;const r=$('#modal-root');
+ return new Promise(res=>{requestModal(()=>{modalResolve=res;const r=$('#modal-root');
  r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
  <div class="modal ${danger?'danger':''}" role="dialog" aria-modal="true">
  <div class="mt"><span class="mic">${icon(ic||(danger?'alert':'info'),18)}</span>${esc(title)}</div>
@@ -765,8 +792,8 @@ function showModal({title,body='',danger=false,confirmText='确认',cancelText='
  ${input?`<input id="modal-input" type="${input.password?'password':'text'}" placeholder="${esc(input.placeholder||'')}" value="${esc(input.value||'')}" autocomplete="off">`:''}
  <div class="macts"><button onclick="closeModal(null)">${esc(cancelText)}</button>
  <button class="${danger?'danger-solid':'primary'}" onclick="modalConfirm()">${esc(confirmText)}</button></div></div>`;
- r.classList.add('on');document.addEventListener('keydown',modalKeys);
- const inp=$('#modal-input');if(inp){inp.focus();inp.select()}})}
+ r.classList.add('on');
+ const inp=$('#modal-input');if(inp){inp.focus();inp.select()}})})}
 const confirmDlg=(title,body,opts={})=>showModal({title,body,...opts}).then(v=>v===true);
 const promptDlg=(title,opts={})=>showModal({title,body:opts.body||'',danger:opts.danger,
  confirmText:opts.confirmText||'确认',input:{value:opts.value||'',placeholder:opts.placeholder||''}});
@@ -836,7 +863,7 @@ async function toggleTheme(){const cur=document.documentElement.dataset.theme===
  document.querySelectorAll('[data-theme-btn]').forEach(b=>b.classList.toggle('primary',b.dataset.themeBtn===cur));
  try{await api('/api/settings/theme',{method:'POST',body:JSON.stringify({theme:cur})})}catch(e){toast('主题保存失败：'+e.message,'err')}}
 async function logout(){try{await api('/api/auth/logout',{method:'POST'})}catch(e){}location.hash='';location.reload()}
-function setTab(t,opts={}){if(!TABS.includes(t))t='nav';tab=t;stopLog();if(typeof stopTraf==='function')stopTraf();toggleSide(false);
+function setTab(t,opts={}){if(!TABS.includes(t))t='nav';tab=t;stopLog();stopContAuto();if(typeof stopTraf==='function')stopTraf();toggleSide(false);
  document.querySelectorAll('.side-i').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
  document.querySelectorAll('.tab-item').forEach(b=>b.classList.toggle('on',b.dataset.t===t));
  if(!opts.fromHash&&location.hash!=='#/'+t)location.hash='#/'+t;
@@ -918,11 +945,41 @@ function filterNav(){const q=($('#navq')?.value||'').toLowerCase();let shown=0;
 /* ---------- 容器 ---------- */
 let contSort='name',contQ='';
 let updatesAutoChecked=false;
+let contDataAt=0,contLastTry=0,contAutoTimer=null,contRefreshing=false,contRefreshErr='';
+function contDataTimeText(){if(!contDataAt)return'';
+ const t=new Date(contDataAt),pad=n=>String(n).padStart(2,'0');
+ const agoS=Math.max(0,Math.round((Date.now()-contDataAt)/1000));
+ return '数据时间 '+pad(t.getHours())+':'+pad(t.getMinutes())+':'+pad(t.getSeconds())+'（'+agoS+' 秒前）'}
+function updateContDataTime(){const el=$('#cont-datatime');if(!el)return;
+ let txt=contDataTimeText()+' · 每 15 秒自动刷新';
+ if(contRefreshErr)txt+=' · 上次刷新失败：'+contRefreshErr;
+ else if(document.hidden)txt+=' · 页面隐藏已暂停';
+ else if(modalIsOpen())txt+=' · 弹窗打开已暂停';
+ el.textContent=txt}
+function stopContAuto(){if(contAutoTimer){clearInterval(contAutoTimer);contAutoTimer=null}}
+function startContAuto(){stopContAuto();
+ contAutoTimer=setInterval(()=>{updateContDataTime();
+  if(tab!=='containers'||document.hidden||modalIsOpen()||contRefreshing)return;
+  if(!$('#contlist'))return; // 日志/详情等子页面不刷回列表
+  if(Date.now()-Math.max(contDataAt,contLastTry)<15000)return;
+  if(document.activeElement&&document.activeElement.id==='contq')return;
+  refreshContainers()},1000)}
+async function refreshContainers(){if(contRefreshing||!$('#contlist'))return;contRefreshing=true;contLastTry=Date.now();
+ const sel=new Set([...document.querySelectorAll('.batchsel:checked')].map(x=>x.value));
+ const sy=window.scrollY;
+ try{const d=await api('/api/containers');
+  if(tab!=='containers')return;
+  containers=d.containers;contData=d;cpuLine(d);contDataAt=Date.now();contRefreshErr='';
+  renderContainers();
+  document.querySelectorAll('.batchsel').forEach(x=>{x.checked=sel.has(x.value)});
+  window.scrollTo(0,sy);
+ }catch(e){contRefreshErr=e.message;updateContDataTime()}
+ finally{contRefreshing=false}}
 async function loadContainers(){const g=++gen;const m=$('#main');m.innerHTML=skel(4);
  try{const d=await api('/api/containers');if(g!==gen)return;
-  containers=d.containers;contData=d;cpuLine(d);renderContainers();
+  containers=d.containers;contData=d;cpuLine(d);contDataAt=Date.now();contRefreshErr='';renderContainers();startContAuto();
   if(!updatesAutoChecked){updatesAutoChecked=true;
-   api('/api/images/check-updates',{method:'POST'}).then(dd=>{
+   api('/api/images/check-updates',{method:'POST',timeoutMs:120000}).then(dd=>{
     dd.results.forEach(r=>updates[r.ref]=r);
     if(tab==='containers')renderContainers()}).catch(()=>{})}}
  catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
@@ -942,7 +999,8 @@ function sortedContainers(){let cs=[...containers];
  return cs.sort(by[contSort]||by.name)}
 function renderContainers(){const m=$('#main');if(!m)return;const d=contData||{};
  m.innerHTML=pageHead('box','容器管理',`CPU 上限合计 ${(d.cpu_limit_total||0).toFixed(2)} 核 / ${d.ncpu||'-'} 核 = ${(d.cpu_limit_pct||0).toFixed(1)}%（守线 ${fmtGuard(cpuGuard(d))}%）`,
-  `<button onclick="checkUpdatesCont(this)">${icon('refresh',16)}检查更新</button>`)
+  `<button onclick="refreshContainers()">${icon('refresh',16)}刷新</button><button onclick="checkUpdatesCont(this)">${icon('download',16)}检查更新</button>`)
+ +`<div class="meta" id="cont-datatime" style="margin:-4px 0 10px">${esc(contDataTimeText())} · 每 15 秒自动刷新</div>`
  +(d.over_limit?`<div class="warnbox">${icon('alert',16)} CPU 上限合计 ${(d.cpu_limit_pct||0).toFixed(1)}% 已超过 ${fmtGuard(cpuGuard(d))}% 守线（设置 → 资源告警可改）</div>`:'')
  +`<div class="statgrid">${contStats().map(([ic,lb,n,bg,fg])=>
   `<div class="stat ${lb==='有更新'&&n?'clickable':''}" ${lb==='有更新'&&n?'onclick="jumpToUpdate()" title="定位到有更新的容器"':''}><div class="sic" style="background:${bg};color:${fg}">${icon(ic,17)}</div><div class="n">${n}</div><div class="lb">${lb}</div></div>`).join('')}</div>`
@@ -1017,7 +1075,7 @@ function jumpToUpdate(id){
   setTimeout(()=>el.classList.remove('flash'),1700);
   toast(target.name+' 有更新，点「更新」按钮升级','warn')})}
 async function checkUpdatesCont(b){const g=gen;b.disabled=true;b.textContent='检查中…';
- try{const d=await api('/api/images/check-updates',{method:'POST'});updates={};
+ try{const d=await api('/api/images/check-updates',{method:'POST',timeoutMs:120000});updates={};
   d.results.forEach(r=>updates[r.ref]=r);
   const n=d.results.filter(r=>r.status==='update').length;
   const unk=d.results.filter(r=>r.status==='unknown');
@@ -1033,17 +1091,17 @@ async function act(id,action,name,self){
  if(name==='Tesea'&&(action==='stop'||action==='restart')){body=`<b>${esc(name)} 是 Tesea 主应用</b>，${label}会影响全部媒体服务。确认？`;danger=true}
  if(!await confirmDlg(label+'容器',body,{danger,confirmText:label}))return;
  const g=gen;
- try{await api(`/api/containers/${encodeURIComponent(id)}/${action}`,{method:'POST'});
+ try{await api(`/api/containers/${encodeURIComponent(id)}/${action}`,{method:'POST',timeoutMs:60000});
   toast(name+' 已'+label);
   if(g===gen)setTimeout(()=>{if(g===gen&&tab==='containers')loadContainers()},800)}
  catch(e){toast(e.message,'err')}}
 function showProgress(title,key){
- const r=$('#modal-root');
+ const entry=requestModal(()=>{const r=$('#modal-root');
  r.innerHTML=`<div class="modal-scrim"></div><div class="modal" role="dialog" aria-modal="true">
  <div class="mt"><span class="mic">${icon('download',18)}</span>${esc(title)}</div>
  <div class="mb"><div id="updstage">准备中…</div><div class="updbar"><i id="updbar" style="width:2%"></i></div>
  <div id="upddetail" style="opacity:.75;font-size:13px"></div></div></div>`;
- r.classList.add('on');
+ r.classList.add('on')});
  const timer=setInterval(async()=>{try{const d=await api('/api/update-progress?key='+encodeURIComponent(key));
   if(!d.found)return;const pr=d.progress;
   const b=$('#updbar'),st=$('#updstage'),dt=$('#upddetail');
@@ -1051,7 +1109,7 @@ function showProgress(title,key){
   if(st)st.textContent=pr.stage+' '+pr.percent+'%';
   if(dt)dt.textContent=pr.detail||'';
  }catch(e){}},700);
- return ()=>{clearInterval(timer);r.classList.remove('on');r.innerHTML=''};
+ return ()=>{clearInterval(timer);entry.cancelled=true;if(modalOpen&&$('#updbar'))closeModal(null)};
 }
 async function recreate(id,name,self,isUpdate){
  if(self){
@@ -1059,22 +1117,29 @@ async function recreate(id,name,self,isUpdate){
   const target=info?.latest||'最新版';
   if(!await confirmDlg('更新 Tesen 自身',`拉取 GHCR ${esc(target)} 并按原参数重建 <b>${esc(name)}</b>？期间页面短暂断开，失败自动回滚。`,{confirmText:'更新'}))return;
   const closeP=showProgress('更新 '+name,name);
-  try{const r=await api('/api/self-update',{method:'POST',body:JSON.stringify({force:true})});
+  try{const r=await api('/api/self-update',{method:'POST',timeoutMs:600000,body:JSON.stringify({force:true})});
    toast(r.message||'更新已启动，约 10 秒后自动刷新');
    setTimeout(()=>location.reload(),12000);
   }catch(e){closeP();toast(e.message,'err')}
   return}
  if(!await confirmDlg(isUpdate?'更新容器':'拉取并重建',`${isUpdate?'拉取新镜像并按原参数重建':'拉取最新镜像并按原参数重建'} <b>${esc(name)}</b>？期间服务短暂中断，失败自动回滚。`,{confirmText:isUpdate?'更新':'重建'}))return;
  const g=gen;const closeP=showProgress((isUpdate?'更新 ':'重建 ')+name,name);
- try{const d=await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST'});closeP();
-  const c=containers.find(x=>x.id===id);if(c)delete updates[c.image];
-  toast(name+(isUpdate?' 更新完成':' 重建完成')+(d.warning?'；'+d.warning:''),d.warning?'warn':'');
-  if(g===gen&&tab==='containers')loadContainers()}
+ try{await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST',timeoutMs:600000});
+  // 后台重建：轮询进度到完成（关页面也不影响后台）
+  for(let i=0;i<600;i++){await new Promise(r=>setTimeout(r,1500));
+   let d=null;try{d=await api('/api/update-progress?key='+encodeURIComponent(name))}catch(e){}
+   if(d&&d.found&&d.progress.done){closeP();
+    if(d.progress.error){toast(d.progress.error,'err')}
+    else{const c=containers.find(x=>x.id===id);if(c)delete updates[c.image];
+     toast(name+(isUpdate?' 更新完成':' 重建完成'));
+     if(g===gen&&tab==='containers')loadContainers()}
+    return}}
+  closeP();toast(name+' 重建仍在后台进行，稍后刷新查看','warn')}
  catch(e){closeP();toast(e.message,'err')}}
 async function delContainer(id,name){
  if(!await confirmDlg('删除容器',`删除容器 <b>${esc(name)}</b>？数据卷不删，容器配置丢失不可恢复。`,{danger:true,confirmText:'删除'}))return;
  const g=gen;
- try{await api('/api/containers/'+encodeURIComponent(id),{method:'DELETE'});toast(name+' 已删除');
+ try{await api('/api/containers/'+encodeURIComponent(id),{method:'DELETE',timeoutMs:60000});toast(name+' 已删除');
   if(g===gen&&tab==='containers')loadContainers()}
  catch(e){toast(e.message,'err')}}
 async function batchAct(action){const sel=[...document.querySelectorAll('.batchsel:checked')];
@@ -1085,7 +1150,7 @@ async function batchAct(action){const sel=[...document.querySelectorAll('.batchs
  if(risky.length&&(action!=='start'))body+=`\n<b>警告：包含 ${esc(risky.join('、'))}（Tesen 自身/Tesea 主应用），操作后页面或媒体服务会中断！</b>`;
  if(!await confirmDlg('批量操作',body,{danger:action==='stop'||risky.length>0,confirmText:'执行'}))return;
  const g=gen;
- try{const d=await api('/api/containers/batch',{method:'POST',
+ try{const d=await api('/api/containers/batch',{method:'POST',timeoutMs:120000,
   body:JSON.stringify({ids:sel.map(x=>x.value),action})});
   const ok=d.results.filter(r=>r.ok).length;
   toast(`完成 ${ok}/${d.results.length}`+(ok<d.results.length?'，失败：'+d.results.filter(r=>!r.ok).map(r=>r.name||r.id).join('、'):''),ok<d.results.length?'warn':'');
@@ -1104,7 +1169,7 @@ async function execCmd(id,name){const cmd=await promptDlg('在 '+name+' 内执�
  const g=++gen;stopLog();
  $('#main').innerHTML=pageHead('terminal',name+' 终端','$ '+cmd,
   `<button onclick="setTab('containers')">${icon('back',15)}返回</button>`)+'<div class="term" id="execout">执行中…</div>';
- try{const d=await api('/api/containers/'+encodeURIComponent(id)+'/exec',{method:'POST',body:JSON.stringify({cmd})});
+ try{const d=await api('/api/containers/'+encodeURIComponent(id)+'/exec',{method:'POST',timeoutMs:30000,body:JSON.stringify({cmd})});
   const el=$('#execout');if(g===gen&&el)el.textContent=(d.output||'（无输出）')+'\n[退出码 '+d.exit_code+']'}
  catch(e){const el=$('#execout');if(g===gen&&el)el.textContent=e.message}}
 /* ---------- 日志 ---------- */
@@ -1407,7 +1472,7 @@ function filterNodeRows(){const q=($('#nodesearch')?.value||'').trim().toLowerCa
   card.style.display=!q||(row&&row.dataset.search.includes(q))?'':'none'})}
 function nodeMenu(key,ev){if(ev)ev.stopPropagation();
  const n=(window._allNodes||[]).find(x=>x.key===key);if(!n)return;
- const r=$('#modal-root');r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
+ requestModal(()=>{const r=$('#modal-root');r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
  <div class="sheet" role="dialog" aria-modal="true"><div class="sheet-t">${esc(n.name)}</div>
  <button class="sheet-item" onclick="closeModal(null);openNodeEdit(${jsq(key)})">${icon('edit',17)}编辑</button>
  ${key!=='local'?`<button class="sheet-item" onclick="closeModal(null);nodeFiles(${jsq(key)},${jsq(n.name)})">${icon('folder',17)}文件管理</button>`:''}
@@ -1417,14 +1482,14 @@ function nodeMenu(key,ev){if(ev)ev.stopPropagation();
  ${n.updateVer?`<button class="sheet-item" onclick="closeModal(null);updateNode(${jsq(key)},${jsq(n.name)},null)">${icon('refresh',17)}更新到 v${esc(n.updateVer)}</button>`:''}
  ${n.meta&&n.meta.homepage?`<button class="sheet-item" onclick="window.open(${jsq(n.meta.homepage)},'_blank')">${icon('external',17)}管理后台</button>`:''}
  ${key!=='local'?`<button class="sheet-item danger" onclick="closeModal(null);delNode(${jsq(key)},${jsq(n.name)})">${icon('trash',17)}删除</button>`:''}
- </div>`;r.classList.add('on')}
+ </div>`;r.classList.add('on')})}
 /* ---------- 编辑弹窗：基本信息 / 套餐信息 / 流量统计 ---------- */
 let editKey='',editDays=7;
 function openNodeEdit(key){editKey=key;editDays=7;
  const n=(window._allNodes||[]).find(x=>x.key===key);if(!n)return;
  const m=n.meta||{},isLocal=key==='local';
  const curSym={CNY:'¥',USD:'$',EUR:'€',HKD:'HK$',JPY:'¥',GBP:'£',SGD:'S$',AUD:'A$',CAD:'C$',TWD:'NT$',KRW:'₩'};
- const r=$('#modal-root');
+ requestModal(()=>{const r=$('#modal-root');
  r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
  <div class="modal editmodal" role="dialog" aria-modal="true">
   <div class="mt">编辑 Agent<button type="button" class="mx" onclick="closeModal(null)" aria-label="关闭">✕</button></div>
@@ -1463,7 +1528,7 @@ function openNodeEdit(key){editKey=key;editDays=7;
   </div>
   <div class="macts"><button onclick="closeModal(null)">取消</button>
   <button class="primary" onclick="saveNodeEdit(this)">保存</button></div>
- </div>`;r.classList.add('on');syncPlanType()}
+ </div>`;r.classList.add('on');syncPlanType()})}
 function setEditTab(t){document.querySelectorAll('.etab').forEach(b=>b.classList.toggle('on',b.dataset.etab===t));
  document.querySelectorAll('.epane').forEach(p=>p.classList.toggle('on',p.dataset.epane===t));
  if(t==='traffic')loadEditTraffic()}
@@ -1514,27 +1579,25 @@ async function saveNodeEdit(btn){const key=editKey,g=gen;
  catch(e){toast(e.message,'err');if(btn&&btn.isConnected){btn.disabled=false;btn.textContent='保存'}}}
 /* ---------- 安装命令选择 ---------- */
 const INSTALL_MODES={
- 'bin':['一键安装（常规源）','二进制安装','免 Docker，装为 systemd 服务；有 Docker 自动启用容器管理。'],
- 'bin-cn':['一键安装（国内源）','二进制安装','免 Docker；顺带装 Docker 时走阿里云镜像源。'],
- 'docker':['Docker 安装（常规源）','Docker 安装','目标机已有 tesen 镜像时使用，容器方式运行 Agent。'],
- 'docker-cn':['Docker 安装（国内源）','Docker 安装','无 Docker 时先用阿里云镜像源安装 Docker，再容器运行。'],
- 'mac':['Mac 二进制（常规源）','Mac 安装','Mac 上装为 launchd 服务（需 sudo）。'],
- 'mac-cn':['Mac 二进制（国内源）','Mac 安装','Mac 上装为 launchd 服务（需 sudo）。'],
- 'mac-docker':['Mac Docker（常规源）','Mac 安装','Mac Docker Desktop 容器方式运行 Agent。'],
- 'mac-docker-cn':['Mac Docker（国内源）','Mac 安装','Mac Docker Desktop 容器方式运行 Agent。']};
+ 'bin':['一键安装','二进制安装','免 Docker，装为 systemd 服务；有 Docker 自动启用容器管理。'],
+ 'bin-cn':['一键安装（Docker 走国内镜像）','二进制安装','二进制仍从主节点下载；仅顺带安装 Docker 时走阿里云镜像源。'],
+ 'docker':['Docker 安装','Docker 安装','从 GHCR 拉取 tesen:latest 镜像，容器方式运行 Agent（限 CPU 0.04 / 内存 128m）。'],
+ 'docker-cn':['Docker 安装（Docker 走国内镜像）','Docker 安装','无 Docker 时先用阿里云镜像源安装 Docker，镜像仍从 GHCR 拉取。'],
+ 'mac':['Mac 二进制','Mac 安装','Mac 上装为 launchd 服务（需 sudo）。'],
+ 'mac-docker':['Mac Docker','Mac 安装','Mac Docker Desktop 容器方式运行 Agent（镜像从 GHCR 拉取）。']};
 function openInstallSheet(){const groups={};
  for(const [k,v] of Object.entries(INSTALL_MODES)){(groups[v[1]]=groups[v[1]]||[]).push([k,v[0]])}
- const r=$('#modal-root');
+ requestModal(()=>{const r=$('#modal-root');
  r.innerHTML=`<div class="modal-scrim" onclick="closeModal(null)"></div>
  <div class="sheet" role="dialog" aria-modal="true"><div class="sheet-t">选择安装命令</div>
  ${Object.entries(groups).map(([g,items])=>`<div class="sheet-g">${esc(g)}</div>`+
   items.map(([k,lb])=>`<button class="sheet-item ${installMode===k?'on':''}" onclick="setInstallMode(${jsq(k)});closeModal(null)">
    ${icon(k.includes('docker')?'box':k.startsWith('mac')?'globe':'download',17)}${esc(lb)}${installMode===k?'<span class="sheet-check">✓</span>':''}</button>`).join('')).join('')}
- </div>`;r.classList.add('on')}
+ </div>`;r.classList.add('on')})}
 async function loadAgent(){const g=++gen;stopTraf();const m=$('#main');m.innerHTML=skel(3);
  try{const [s,d]=await Promise.all([api('/api/system'),api('/api/containers')]);
   if(g!==gen)return;sys=s;containers=d.containers;contData=d;cpuLine(d);
-  const lname=(s.local_meta&&s.local_meta.name)||'本机节点（FNAS）';
+  const lname=(s.local_meta&&s.local_meta.name)||'本机节点';
   const ltraffic=s.net_rx!=null?{net_rx:s.net_rx,net_tx:s.net_tx,net_rx_rate:s.net_rx_rate,net_tx_rate:s.net_tx_rate,month_rx:s.month_rx,month_tx:s.month_tx,month_total:s.month_total,month_since_at:s.month_since_at,month_since_date_only:s.month_since_date_only}:null;
   const lst={cpu_pct:s.cpu_pct,mem_total:s.mem_total,mem_available:s.mem_available,disk_total:s.disk_total,disk_free:s.disk_free,ncpu:s.ncpu,loadavg:s.loadavg};
   window._allNodes=[{key:'local',name:lname,addr:'本机主节点',addrFull:'',online:true,meta:s.local_meta||{},traffic:ltraffic,status:lst}];
@@ -1563,7 +1626,7 @@ async function loadAgent(){const g=++gen;stopTraf();const m=$('#main');m.innerHT
    <div class="steps">
    <div class="step"><span class="stepnum">1</span><div class="stept">选择安装方式<button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div>
    <div class="meta info-body" style="margin:0 0 10px">Agent 只开令牌鉴权的节点接口，无管理员密码面；令牌在本机加密存储。建议只在内网/VPN 暴露 8420，云安全组需放行 TCP 8420。</div>
-   <button type="button" class="installpick" onclick="openInstallSheet()"><span id="installmode-label">一键安装（常规源）</span><span class="chev">›</span></button>
+   <button type="button" class="installpick" onclick="openInstallSheet()"><span id="installmode-label">一键安装</span><span class="chev">›</span></button>
    <div class="stepd" id="installmode-desc" style="margin:9px 0 0">免 Docker，装为 systemd 服务；有 Docker 自动启用容器管理。</div>
    <div class="dockeropt" id="dockeropt"><div><div class="dt">顺带安装 Docker</div><div class="dd">目标机没装 Docker 时一并装好</div></div>
    <label class="switch"><input type="checkbox" id="withdocker" onchange="renderAgentCmds()"><span class="sw"></span></label></div></div>
@@ -1573,13 +1636,13 @@ async function loadAgent(){const g=++gen;stopTraf();const m=$('#main');m.innerHT
    <code id="agentcmd-show"></code>
    <div class="cmdacts"><button type="button" id="cmdcopybtn" onclick="copyAgentCmd()">${icon('copy',14)}复制命令</button>
    <button type="button" onclick="toggleTokenShow(this)">${icon('eye',14)}显示令牌</button>
-   <button type="button" onclick="genAgentToken(true);toast('已重新生成：旧安装命令失效，需在目标机用新命令重跑安装','warn')">${icon('refresh',14)}重新生成</button></div></div>
+   <button type="button" onclick="genAgentToken(true);fetchInstallCode();toast('已重新生成：旧安装命令失效，需在目标机用新命令重跑安装','warn')">${icon('refresh',14)}重新生成</button></div></div>
    <div class="tokrow"><span class="tlb2">令牌</span><code id="tokshow">••••••••</code><span class="meta" style="margin:0">默认打码，复制的命令含完整令牌</span></div></div>
    <div class="step"><span class="stepnum">3</span><div class="stept">确认并添加</div>
    <div class="stepd">装好后名称、地址、令牌会自动填好，核对后点添加。</div>
    <div id="ndpending" class="pendbox"></div>
    <div class="addform">
-   <div class="fld"><label for="ndname">节点名称</label><input id="ndname" placeholder="如 Jio" autocomplete="off"></div>
+   <div class="fld"><label for="ndname">节点名称</label><input id="ndname" placeholder="如 node-1" autocomplete="off"></div>
    <div class="fld"><label for="ndaddr">节点地址</label><input id="ndaddr" placeholder="http://主机:8420" autocomplete="off" inputmode="url"></div>
    <div class="fld"><label for="ndtoken">Agent 令牌</label><input id="ndtoken" type="password" placeholder="装好后自动填，或粘贴令牌" autocomplete="new-password" name="ndtoken-noautofill" data-lpignore="true" oninput="setAgentToken(this.value.trim(),true)"></div>
    <div class="metaform on" style="border:0;padding-top:2px"><div class="mfgrid">
@@ -1594,8 +1657,8 @@ async function loadAgent(){const g=++gen;stopTraf();const m=$('#main');m.innerHT
    <label class="switch" style="margin-top:8px"><input type="checkbox" id="ndautoupd" checked><span class="sw"></span>Agent 自动更新（跟随主节点版本）</label></div>
    <div id="ndresult" class="meta"></div><div class="acts"><button id="ndaddbtn" class="primary" onclick="addNode(this)">${icon('plus',15)}添加并验证</button></div></div></div>
    </div></div></div>`;
-  window._agentBase=/^\d+\.\d+\.\d+\.\d+$/.test(location.hostname)?location.protocol+'//nas.899215.xyz'+(location.port?':'+location.port:''):location.origin;window._agentVer=s.version||'';
-  installMode='bin';genAgentToken();renderNodeOverview();loadNodes(g);startTraf(g);pollPending(g);
+  window._agentBase=s.public_host?(s.public_host.includes('://')?s.public_host:location.protocol+'//'+s.public_host):location.origin;window._agentVer=s.version||'';
+  installMode='bin';genAgentToken();fetchInstallCode();renderNodeOverview();loadNodes(g);startTraf(g);pollPending(g);
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
 
 
@@ -1612,17 +1675,18 @@ async function pollPending(g){for(let i=0;i<40;i++){if(g!==gen||tab!=='agent')re
  }catch(e){}
  await new Promise(r=>setTimeout(r,3000))}}
 let agentToken='',installMode='bin',tokenShown=false;
+async function fetchInstallCode(){try{const d=await api('/api/nodes/install-code',{method:'POST'});window._installCode=d.code||'';renderAgentCmds()}catch(e){window._installCode=''}}
 function agentCmdText(){const base=window._agentBase||location.origin;
- const dockerRun=`docker run -d --name tesen-agent --restart unless-stopped -p 8420:8420 -e AGENT_MODE=1 -e AGENT_TOKEN=${agentToken} -e SELF_NAME=tesen-agent -v /var/run/docker.sock:/var/run/docker.sock tesen:${window._agentVer||''}`;
+ const dockerRun=`docker run -d --name tesen-agent --restart unless-stopped --cpus=0.04 --memory=128m -p 8420:8420 -e AGENT_MODE=1 -e AGENT_TOKEN=${agentToken} -e SELF_NAME=tesen-agent -v /var/run/docker.sock:/var/run/docker.sock ghcr.io/cpx8906115/tesen:latest`;
  if(installMode==='docker')return dockerRun;
  if(installMode==='docker-cn')return `command -v docker >/dev/null 2>&1 || (curl -fsSL https://get.docker.com | sh -s -- --mirror Aliyun && systemctl enable --now docker); ${dockerRun}`;
- if(installMode==='mac-docker'||installMode==='mac-docker-cn')return dockerRun;
+ if(installMode==='mac-docker')return dockerRun;
  const wd=$('#withdocker');
  const arg=wd&&wd.checked?(installMode.endsWith('-cn')?' docker-cn':' docker'):'';
  const pre=installMode.startsWith('mac')?'sudo ':'';
- return `curl -fsSL ${base}/agent-bin/install.sh | ${pre}sh -s -- ${agentToken}${arg}`}
+ return `curl -fsSL ${base}/agent-bin/install.sh | ${pre}sh -s -- ${agentToken}${arg||' -'} ${window._installCode||''}`}
 function renderAgentCmds(){const el=$('#agentcmd-show');if(!el)return;
- const cmd=agentCmdText(),masked=agentToken?cmd.split(agentToken).join('••••••••••••'):cmd;
+ const cmd=agentCmdText();let masked=agentToken?cmd.split(agentToken).join('••••••••••••'):cmd;if(window._installCode)masked=masked.split(window._installCode).join('••••••••');
  el.innerHTML=esc(tokenShown?cmd:masked).replace(tokenShown&&agentToken?esc(agentToken):'••••••••••••','<span class="tok">'+(tokenShown?esc(agentToken):'••••••••••••')+'</span>');
  const ts=$('#tokshow');if(ts)ts.textContent=agentToken?(tokenShown?agentToken:agentToken.slice(0,4)+'••••••••'+agentToken.slice(-4)+'（'+agentToken.length+' 位）'):'—'}
 function setAgentToken(t,fromInput){agentToken=t||'';renderAgentCmds()}
@@ -1640,7 +1704,7 @@ function genAgentToken(force){const cur=$('#ndtoken');
  if(force&&cur)cur.value='';
  const a=new Uint8Array(32);crypto.getRandomValues(a);
  setAgentToken([...a].map(x=>x.toString(16).padStart(2,'0')).join(''))}
-async function copyAgentCmd(){const text=agentCmdText(),btn=$('#cmdcopybtn');
+async function copyAgentCmd(){if(!window._installCode)await fetchInstallCode();const text=agentCmdText(),btn=$('#cmdcopybtn');
  try{await navigator.clipboard.writeText(text)}catch(e){const ta=document.createElement('textarea');
   ta.value=text;document.body.appendChild(ta);ta.select();document.execCommand('copy');ta.remove()}
  toast('命令已复制（含完整令牌）');
@@ -1650,7 +1714,7 @@ function verNewer(a,b){const pa=String(a||'').split('.'),pb=String(b||'').split(
  for(let i=0;i<3;i++){const x=parseInt(pa[i])||0,y=parseInt(pb[i])||0;if(x!==y)return x>y}return false}
 async function updateNode(id,name,btn){const g=gen;
  if(btn){btn.disabled=true;btn.textContent='更新中…'}
- try{await api('/api/nodes/'+encodeURIComponent(id)+'/update',{method:'POST'});
+ try{await api('/api/nodes/'+encodeURIComponent(id)+'/update',{method:'POST',timeoutMs:180000});
   toast(name+' 更新已推送，Agent 重启中');
   setTimeout(()=>{if(g===gen&&tab==='agent')loadAgent()},6000);
  }catch(e){toast(e.message,'err');if(btn&&btn.isConnected){btn.disabled=false;btn.innerHTML=icon('refresh',14)+'更新'}}}
@@ -1662,7 +1726,8 @@ async function loadNodes(g){try{const nd=await api('/api/nodes');
    addrFull:n.addr,online:n.online,meta:n.meta||{},traffic:n.traffic,status:n.status,
    updateVer:n.online&&n.status&&verNewer(nd.version,n.status.version)?nd.version:''}))].filter(Boolean);
   renderNodeOverview();
-  el.innerHTML=nodes.map(n=>`<div class="card ccard nodecard ${n.online?'st-running':'st-exited'} ${nodeExpand[n.id]?'open':''}" data-nodecard="${esc(n.id)}">
+  const binWarn=nd.agent_bin_warning?`<div class="errbox" style="margin-bottom:10px">${esc(nd.agent_bin_warning)}</div>`:'';
+  el.innerHTML=binWarn+nodes.map(n=>`<div class="card ccard nodecard ${n.online?'st-running':'st-exited'} ${nodeExpand[n.id]?'open':''}" data-nodecard="${esc(n.id)}">
    ${nodeRowHTML(n.id,n.name,n.addr.replace(/^https?:\/\//,'')+(n.status&&n.status.version?' · v'+n.status.version:'')+(n.error?' · '+n.error:''),n.online,n.meta,n.traffic,n.status)}
    <div class="nodebody">
    ${n.status?`<div class="nodechips"><span class="nchip"><span class="nl">CPU</span><b>${n.status.ncpu} 核</b></span><span class="nchip"><span class="nl">负载</span><b>${esc(n.status.loadavg||'-')}</b></span><span class="nchip"><span class="nl">内存可用</span><b>${fmtB(n.status.mem_available)} / ${fmtB(n.status.mem_total)}</b></span><span class="nchip"><span class="nl">磁盘可用</span><b>${fmtB(n.status.disk_free)} / ${fmtB(n.status.disk_total)}</b></span>${n.status.docker===false?'':`<span class="nchip acc"><span class="nl">DOCKER</span><b>${esc(n.status.docker_version||'-')}</b></span><span class="nchip"><span class="nl">容器</span><b>${n.status.running}/${n.status.containers} 运行</b></span>`}</div>`:''}
@@ -1673,7 +1738,7 @@ async function loadNodes(g){try{const nd=await api('/api/nodes');
    <button class="sm" onclick="openNodeEdit(${jsq(n.id)})">${icon('edit',14)}编辑</button>
    <button class="sm danger" onclick="delNode(${jsq(n.id)},${jsq(n.name)})">${icon('trash',14)}删除</button></div>
    </div></div>`).join('')
-   ||emptyHTML('server','暂无远程节点，在下方添加');
+   +(nodes.length?'':emptyHTML('server','暂无远程节点，在下方添加'));
   filterNodeRows();
  }catch(e){if(g!==gen)return;const el=$('#nodelist');
   if(el)el.innerHTML='<div class="errbox">节点列表读取失败：'+esc(e.message)+'</div>'}}
@@ -1728,7 +1793,7 @@ async function nodeAct(nid,cid,action,cname,nname,self){
   body=`<b>${esc(cname)} 是远程 Agent 自身</b>，${label}后节点将失联，需靠 restart 策略或上机恢复。确认？`;danger=true}
  if(!await confirmDlg(label+'远程容器',body,{danger,confirmText:label}))return;
  const g=gen;
- try{await api(`/api/nodes/${encodeURIComponent(nid)}/containers/${encodeURIComponent(cid)}/${action}`,{method:'POST'});
+ try{await api(`/api/nodes/${encodeURIComponent(nid)}/containers/${encodeURIComponent(cid)}/${action}`,{method:'POST',timeoutMs:60000});
   toast(cname+' 已操作');
   if(g===gen)setTimeout(()=>{if(g===gen)nodeContainers(nid,nname)},800)}
  catch(e){toast(e.message,'err')}}
@@ -1774,7 +1839,7 @@ function nfDownload(path){const a=document.createElement('a');
 async function nfUpload(input){const f=input.files&&input.files[0];input.value='';if(!f)return;
  const send=async ow=>{const fd=new FormData();fd.append('file',f);
   const r=await fetch('/api/nodes/'+encodeURIComponent(nfState.id)+'/files/upload?path='+
-   encodeURIComponent(nfState.path)+(ow?'&overwrite=1':''),{method:'POST',body:fd});
+   encodeURIComponent(nfState.path)+(ow?'&overwrite=1':''),{method:'POST',body:fd,headers:{'X-Tesen-Request':'1'}});
   const d=await r.json().catch(()=>({}));return{r,d}};
  toast('上传中：'+f.name+'（'+fmtB(f.size)+'）');
  try{let{r,d}=await send(false);
@@ -1826,7 +1891,7 @@ async function composeAct(name,action,contNames){
   body+=`\n<b>警告：该项目包含 ${esc(risky.join('、')||name)}（Tesen 自身/Tesea 主应用），${label}后页面或媒体服务会中断！</b>`;danger=true}
  if(!await confirmDlg(label+'项目',body,{danger,confirmText:label}))return;
  const g=gen;
- try{const d=await api(`/api/compose/${encodeURIComponent(name)}/${action}`,{method:'POST'});
+ try{const d=await api(`/api/compose/${encodeURIComponent(name)}/${action}`,{method:'POST',timeoutMs:120000});
   const failed=d.failed||[];
   toast('已处理 '+(d.done||[]).join(', ')+(failed.length?'；失败：'+failed.map(f=>f.name).join('、'):''),failed.length?'warn':'');
   if(g===gen)setTimeout(()=>{if(g===gen&&tab==='compose')loadCompose()},800)}
@@ -1883,7 +1948,7 @@ async function delImage(id,name){
  catch(e){toast(e.message,'err')}}
 async function checkUpdates(){const b=$('#chk');const g=gen;
  if(b){b.disabled=true;b.textContent='检查中…'}
- try{const d=await api('/api/images/check-updates',{method:'POST'});updates={};
+ try{const d=await api('/api/images/check-updates',{method:'POST',timeoutMs:120000});updates={};
   d.results.forEach(r=>updates[r.ref]=r);
   const n=d.results.filter(r=>r.status==='update').length;
   const unk=d.results.filter(r=>r.status==='unknown');
@@ -1896,7 +1961,7 @@ async function checkUpdates(){const b=$('#chk');const g=gen;
 async function pull(ref){
  if(!await confirmDlg('拉取镜像','拉取 <b>'+esc(ref)+'</b> 最新镜像？（不重建容器）',{confirmText:'拉取'}))return;
  const g=gen;const closeP=showProgress('拉取 '+ref,ref);
- try{await api('/api/images/pull',{method:'POST',body:JSON.stringify({image:ref})});closeP();
+ try{await api('/api/images/pull',{method:'POST',timeoutMs:900000,body:JSON.stringify({image:ref})});closeP();
   toast('拉取完成');if(g===gen&&tab==='images')loadImages()}
  catch(e){closeP();toast(e.message,'err')}}
 /* ---------- 文件管理 ---------- */
@@ -2032,7 +2097,7 @@ async function loadClean(){const g=++gen;const m=$('#main');
 async function prune(img,cache){
  if(!await confirmDlg('确认清理','此操作不可恢复（镜像可重新拉取）。',{danger:true,confirmText:'清理'}))return;
  const g=gen;
- try{const d=await api('/api/prune',{method:'POST',body:JSON.stringify({images:img,cache:cache})});
+ try{const d=await api('/api/prune',{method:'POST',timeoutMs:120000,body:JSON.stringify({images:img,cache:cache})});
   toast('删除 '+(d.images_deleted||0)+' 个，回收 '+fmtB((d.images_reclaimed||0)+(d.cache_reclaimed||0)));
   if(g===gen&&tab==='clean')loadClean()}
  catch(e){toast(e.message,'err')}}
@@ -2056,7 +2121,7 @@ async function pruneTagged(){const ids=[...document.querySelectorAll('.untagged-
  if(!await confirmDlg('删除镜像','确认删除勾选的 '+ids.length+' 个有标签镜像（约 '+fmtB(sel.size)+'）？含回滚镜像时将失去回滚。',
    {danger:true,confirmText:'删除'}))return;
  const g=gen;
- try{const d=await api('/api/prune',{method:'POST',body:JSON.stringify({image_ids:ids})});
+ try{const d=await api('/api/prune',{method:'POST',timeoutMs:120000,body:JSON.stringify({image_ids:ids})});
   toast('删除 '+(d.tagged_deleted||0)+' 个，回收约 '+fmtB(d.tagged_reclaimed||0)+
    ((d.tagged_failed||[]).length?'，失败 '+d.tagged_failed.length+'：'+d.tagged_failed[0]:''),
    (d.tagged_failed||[]).length?'warn':'');
@@ -2102,14 +2167,18 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <label class="switch"><input type="checkbox" id="selfauto" ${s.self_auto_update?'checked':''}><span class="sw"></span>自动自更新</label>
    <div class="acts"><button onclick="checkSelfUpdate()">${icon('search',14)}检查更新</button>
    <button class="amber" id="selfupdbtn" onclick="doSelfUpdate()" disabled>${icon('download',14)}立即更新</button></div></div>
-   <div class="card alert-card"><div class="alert-head"><div class="alert-title"><b>${icon('activity',16)} 资源告警 + 健康巡检</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div>
-   <label class="switch"><input type="checkbox" id="alerton" ${s.alert_enabled?'checked':''}><span class="sw"></span>启用</label></div>
-   <div class="meta info-body">每分钟巡检：整机 CPU 持续超「守线-1」告警、超「守线+2」紧急告警（默认守线 26% 即 25%/28%，FNAS 封禁线口径；Jio 等主机把守线改大即可）；容器 CPU 按上限算（无上限按单核）、内存按容器 limit（无 limit 按宿主机），持续超阈值 3 分钟才告警，unhealthy/dead/restarting 立即告警，经 TG + webhook 通知（冷却 2 小时，紧急 30 分钟，阈值 0 = 该项不告警）</div>
+   <div class="card alert-card"><div class="alert-head"><div class="alert-title"><b>${icon('activity',16)} 资源告警 + 健康巡检</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button></div></div>
+   <div class="meta info-body">每分钟巡检。整机守线与容器告警可独立开关。容器启动/更新后 30 分钟为观察期：期间超阈值只记录峰值、期满发一条汇总（更新后刷元数据冲高不再紧急刷屏），期满仍超才告警；告警带已运行时间、本轮峰值与整机 CPU，回落后发恢复通知。另含节点离线（连续 3 次探测失败）、磁盘用量、Docker 不可达告警。经 TG + webhook 通知，阈值 0 = 该项不告警。</div>
+   <div style="display:flex;flex-wrap:wrap;gap:8px 22px;margin-top:10px">
+   <label class="switch"><input type="checkbox" id="hostalerton" ${(s.host_alert_enabled??s.alert_enabled)?'checked':''}><span class="sw"></span>整机 CPU 守线告警</label>
+   <label class="switch"><input type="checkbox" id="contalerton" ${(s.container_alert_enabled??s.alert_enabled)?'checked':''}><span class="sw"></span>容器/健康/节点/磁盘告警</label></div>
    <div class="alert-grid">
-    <div class="alert-field"><label for="alertcpu">CPU 阈值</label><div class="alert-input"><input id="alertcpu" type="number" min="0" max="600" value="${s.alert_cpu_pct??85}"><span>%</span></div></div>
-    <div class="alert-field"><label for="alertmem">内存阈值</label><div class="alert-input"><input id="alertmem" type="number" min="0" max="100" value="${s.alert_mem_pct??90}"><span>%</span></div></div>
+    <div class="alert-field"><label for="alertcpu">容器 CPU 阈值</label><div class="alert-input"><input id="alertcpu" type="number" min="0" max="600" value="${s.alert_cpu_pct??85}"><span>%</span></div></div>
+    <div class="alert-field"><label for="alertmem">容器内存阈值</label><div class="alert-input"><input id="alertmem" type="number" min="0" max="100" value="${s.alert_mem_pct??90}"><span>%</span></div></div>
     <div class="alert-field"><label for="cpuguard">CPU 上限守线</label><div class="alert-input"><input id="cpuguard" type="number" min="1" max="1000" step="1" value="${s.cpu_limit_guard_pct??26}"><span>%</span></div></div>
-   </div></div>
+    <div class="alert-field"><label for="alertdisk">磁盘用量阈值</label><div class="alert-input"><input id="alertdisk" type="number" min="0" max="100" value="${s.alert_disk_pct??90}"><span>%</span></div></div>
+   </div>
+   <div class="acts"><button onclick="testAlert(this)">${icon('activity',14)}发送测试告警</button></div></div>
    <div class="card"><b>${icon('link',16)} 导航自定义链接</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button><div class="meta info-body">每行一个：名称|地址（只允许 http(s)://）</div>
    <textarea id="links" style="min-height:90px">${esc((s.custom_links||[]).map(l=>l.name+'|'+l.url).join('\n'))}</textarea></div>
    <div class="card"><b>${icon('sun',16)} 主题</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button><div class="acts" style="border:0;padding-top:4px">
@@ -2122,22 +2191,36 @@ async function loadSettings(){const g=++gen;const m=$('#main');
    <input id="newpw" type="password" placeholder="新密码（至少 8 位，留空不改）" autocomplete="new-password">
    <input id="newpw2" type="password" placeholder="再输入一次新密码" autocomplete="new-password">
    <div class="acts"><button onclick="changePassword()">${icon('key',14)}保存账号与密码</button></div></div></div>
+   <div class="card"><b>${icon('globe',16)} 公开地址</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button>
+   <div class="meta info-body">Agent 安装命令与自动更新回连主节点用的对外地址。留空则用当前访问地址（后台自动更新无访问地址可借，留空时跳过推送）；填域名后安装命令不再暴露 IP。</div>
+   <input id="publichost" placeholder="如 example.com:8420（留空=用当前访问地址）" value="${esc(s.public_host||'')}" autocomplete="off" inputmode="url"></div>
+   <div class="card"><b>${icon('database',16)} 备份与恢复</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button>
+   <div class="meta info-body">导出含设置、节点（含令牌密文）、本机节点信息与各 compose；管理员账号（auth）默认不含，勾选后才打包。导入先全量校验（非法包整包拒绝、不写盘），旧文件留 .bak；恢复 auth 后需重新登录。含 secret，妥善保管。</div>
+   <label class="switch"><input type="checkbox" id="backup-auth"><span class="sw"></span>导出/恢复时包含管理员账号（auth）</label>
+   <div class="acts"><button onclick="exportBackup()">${icon('download',15)}导出备份</button>
+   <button onclick="document.querySelector('#backup-file')?.click()">${icon('save',15)}导入备份…</button>
+   <input type="file" id="backup-file" accept=".zip,application/zip" style="display:none" onchange="importBackup(this)"></div>
+   <div class="meta" id="backup-result"></div></div>
+   <div class="card"><b>${icon('logs',16)} 操作审计</b><button class="info-btn" onclick="toggleInfo(this)" aria-expanded="false" aria-label="说明">❕</button>
+   <div class="meta info-body">容器启停/重建/删除、compose 保存、设置保存、节点增删、自更新、备份导入导出都会记一条（不含任何密钥）。日志上限 1MiB，超限轮转保留一份旧档。</div>
+   <div class="acts"><button onclick="loadAudit()">${icon('refresh',15)}刷新审计</button></div>
+   <div class="auditlist" id="auditlist"><div class="meta">加载中…</div></div></div>
+   <div class="dirtyhint" id="settings-dirty">● 有未保存的修改，点「保存设置」生效（主题/TG/密码为单独保存，不在此列）</div>
    <div class="acts" style="border:0">
-   <button class="amber" onclick="saveSettings()">${icon('save',15)}保存设置</button>
-   <button onclick="exportBackup()">${icon('download',15)}导出备份（设置+compose）</button></div>`;
-  loadTG(g);checkSelfUpdate(true);api('/api/auth/state').then(st=>{const el=$('#adminuser');if(el&&st.username)el.value=st.username}).catch(()=>{});
+   <button class="amber" id="savesettingsbtn" onclick="saveSettings()">${icon('save',15)}保存设置</button></div>`;
+  loadTG(g);checkSelfUpdate(true);loadAudit();initSettingsDirty();api('/api/auth/state').then(st=>{const el=$('#adminuser');if(el&&st.username)el.value=st.username}).catch(()=>{});
  }catch(e){if(g===gen)m.innerHTML='<div class="errbox">'+esc(e.message)+'</div>'}}
 let selfUpd=null;
 async function checkSelfUpdate(silent){const el=$('#selfupdstate');if(!el)return;
  if(!silent)el.textContent='检查中…';
- try{selfUpd=await api('/api/self-update/check');
+ try{selfUpd=await api('/api/self-update/check'+(silent?'':'?refresh=1'));
   el.textContent=selfUpd.update_available?`当前 ${selfUpd.current}，有新版 ${selfUpd.latest}`:(selfUpd.current===selfUpd.latest?`当前 ${selfUpd.current}，已是最新版`:`当前 ${selfUpd.current}（GHCR 最新 ${selfUpd.latest}）`);
   const b=$('#selfupdbtn');if(b)b.disabled=!selfUpd.update_available;
  }catch(e){el.textContent='检查失败：'+e.message}}
 async function doSelfUpdate(){if(!selfUpd?.update_available)return;
  if(!await confirmDlg('Tesen 自更新',`更新到 ${selfUpd.latest}？容器将重建，页面短暂断开，失败自动回滚。`,{confirmText:'更新'}))return;
  const el=$('#selfupdstate');el.textContent='拉取镜像并启动更新…';
- try{const r=await api('/api/self-update',{method:'POST',body:'{}'});
+ try{const r=await api('/api/self-update',{method:'POST',timeoutMs:600000,body:'{}'});
   el.textContent=r.message||'更新已启动';toast('更新已启动，约 10 秒后自动刷新');
   setTimeout(()=>location.reload(),12000);
  }catch(e){el.textContent='更新失败：'+e.message;toast(e.message,'err')}}
@@ -2152,6 +2235,8 @@ async function setTheme(t){if(settings)settings.theme=t;
  document.querySelectorAll('[data-theme-btn]').forEach(b=>b.classList.toggle('primary',b.dataset.themeBtn===t));
  try{await api('/api/settings/theme',{method:'POST',body:JSON.stringify({theme:t})})}
  catch(e){toast('主题保存失败：'+e.message,'err')}}
+async function testAlert(b){b.disabled=true;try{const d=await api('/api/alerts/test',{method:'POST',body:'{}'});
+ toast('测试告警已发送（'+(d.channels||[]).join(' + ')+'）')}catch(e){toast(e.message,'err')}finally{b.disabled=false}}
 async function saveSettings(){if(!settings)return;
  const links=$('#links').value.split('\n').map(l=>l.trim()).filter(Boolean)
   .map(l=>{const i=l.indexOf('|');return i<0?{name:l,url:''}:{name:l.slice(0,i).trim(),url:l.slice(i+1).trim()}});
@@ -2159,17 +2244,19 @@ async function saveSettings(){if(!settings)return;
  if(bad.length){toast('自定义链接不合法（需 名称|http(s)://地址）：'+bad.map(l=>l.name||l.url).join('、'),'err');return}
  const hook=$('#webhook').value.trim();
  if(hook&&!validHTTP(hook)){toast('webhook 只允许 http(s):// 地址','err');return}
- const cpu=parseFloat($('#alertcpu').value),mem=parseFloat($('#alertmem').value),guard=parseFloat($('#cpuguard').value);
- if(!(cpu>=0&&cpu<=600)||!(mem>=0&&mem<=100)){toast('告警阈值超出范围（CPU 0-600，内存 0-100）','err');return}
+ const pubhost=$('#publichost').value.trim();
+ if(pubhost&&!/^(https?:\/\/)?(\[[0-9a-fA-F:]+\]|[A-Za-z0-9]([A-Za-z0-9.\-]*[A-Za-z0-9])?)(:\d{1,5})?$/.test(pubhost)){toast('公开地址格式应为 域名[:端口]（不带路径）','err');return}
+ const cpu=parseFloat($('#alertcpu').value),mem=parseFloat($('#alertmem').value),guard=parseFloat($('#cpuguard').value),disk=parseFloat($('#alertdisk').value);
+ if(!(cpu>=0&&cpu<=600)||!(mem>=0&&mem<=100)||!(disk>=0&&disk<=100)){toast('告警阈值超出范围（CPU 0-600，内存/磁盘 0-100）','err');return}
  if(!(guard>=1&&guard<=1000)){toast('CPU 上限守线应在 1-1000%','err');return}
  const body={...settings,
   auto_update:$('#au').checked,auto_update_time:$('#aut').value,
   auto_update_names:[...document.querySelectorAll('.auname:checked')].map(x=>x.value),
   clean_after_update:$('#cleanafter').checked,
   update_notify:$('#notifyon').checked,notify_webhook:hook,
-  alert_enabled:$('#alerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,cpu_limit_guard_pct:guard,self_auto_update:$('#selfauto').checked,
-  custom_links:links};
- try{settings=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});toast('设置已保存')}
+  alert_enabled:$('#hostalerton').checked||$('#contalerton').checked,host_alert_enabled:$('#hostalerton').checked,container_alert_enabled:$('#contalerton').checked,alert_cpu_pct:cpu,alert_mem_pct:mem,alert_disk_pct:disk,cpu_limit_guard_pct:guard,self_auto_update:$('#selfauto').checked,
+  custom_links:links,public_host:pubhost};
+ try{settings=await api('/api/settings',{method:'POST',body:JSON.stringify(body)});toast('设置已保存');settingsSnapshot=collectSettingsForm();updateSettingsDirty()}
  catch(e){toast(e.message,'err')}}
 async function changePassword(){const oldPw=$('#oldpw').value,newPw=$('#newpw').value;
  if(newPw&&newPw.length<8){toast('新密码至少 8 位','err');return}
@@ -2180,10 +2267,59 @@ async function changePassword(){const oldPw=$('#oldpw').value,newPw=$('#newpw').
   $('#oldpw').value=$('#newpw').value=$('#newpw2').value='';
   toast('管理员账号与密码已保存')}
  catch(e){toast(e.message,'err')}}
+let settingsSnapshot='';
+function collectSettingsForm(){const v=id=>{const el=document.getElementById(id);return el?(el.type==='checkbox'?el.checked:el.value):null};
+ return JSON.stringify({au:v('au'),aut:v('aut'),cleanafter:v('cleanafter'),notifyon:v('notifyon'),
+  webhook:v('webhook'),hostalerton:v('hostalerton'),contalerton:v('contalerton'),
+  alertcpu:v('alertcpu'),alertmem:v('alertmem'),cpuguard:v('cpuguard'),alertdisk:v('alertdisk'),
+  links:v('links'),selfauto:v('selfauto'),publichost:v('publichost'),
+  aunames:[...document.querySelectorAll('.auname:checked')].map(x=>x.value).sort()})}
+function updateSettingsDirty(){const el=$('#settings-dirty');if(!el)return;
+ const dirty=settingsSnapshot!==''&&collectSettingsForm()!==settingsSnapshot;
+ el.classList.toggle('on',dirty);
+ const b=$('#savesettingsbtn');if(b)b.textContent=dirty?'保存设置（有未保存修改）':'保存设置'}
+function initSettingsDirty(){settingsSnapshot=collectSettingsForm();updateSettingsDirty();
+ document.querySelectorAll('#main input,#main textarea,#main select').forEach(el=>{
+  el.addEventListener('input',updateSettingsDirty);el.addEventListener('change',updateSettingsDirty)})}
+const AUDIT_LABELS={'container.start':'启动容器','container.stop':'停止容器','container.restart':'重启容器',
+ 'container.rebuild':'重建容器','container.delete':'删除容器','compose.save':'保存 Compose',
+ 'compose.start':'Compose 启动','compose.stop':'Compose 停止','compose.restart':'Compose 重启',
+ 'settings.save':'保存设置','node.add':'添加节点','node.delete':'删除节点','node.update':'更新节点 Agent',
+ 'self.update':'Tesen 自更新','backup.export':'导出备份','backup.import':'导入备份'};
+async function loadAudit(){const el=$('#auditlist');if(!el)return;
+ try{const d=await api('/api/audit?limit=50');const rows=d.entries||[];
+  el.innerHTML=rows.length?rows.map(e=>`<div class="auditrow"><span class="at">${esc(e.time)}</span>
+   <span class="aa">${esc(AUDIT_LABELS[e.action]||e.action)}</span>
+   ${e.target?`<span>${esc(e.target)}</span>`:''}
+   <span class="badge ${e.result==='ok'?'running':'exited'}">${e.result==='ok'?'成功':'失败'}</span>
+   ${e.detail?`<span class="ad">${esc(e.detail)}</span>`:''}</div>`).join('')
+   :'<div class="meta">暂无审计记录</div>'}
+ catch(e){el.innerHTML='<div class="errbox">审计读取失败：'+esc(e.message)+'</div>'}}
 async function exportBackup(){
- if(!await confirmDlg('导出备份','备份包含 settings.json 与各 compose 文件，<b>可能含 webhook 地址、环境变量密码等 secret</b>。确认导出并妥善保管？',
+ const withAuth=$('#backup-auth')?.checked;
+ if(!await confirmDlg('导出备份','备份包含设置、节点（令牌密文）、本机节点信息与各 compose'+(withAuth?'，<b>且含管理员账号 auth（密码哈希+会话密钥）</b>':'（不含管理员账号）')+'，<b>可能含 webhook、环境变量密码等 secret</b>。确认导出并妥善保管？',
    {danger:true,confirmText:'导出'}))return;
- location.assign('/api/backup')}
+ location.assign('/api/backup'+(withAuth?'?include_auth=1':''))}
+async function importBackup(input){const file=input.files&&input.files[0];input.value='';
+ if(!file)return;
+ const withAuth=$('#backup-auth')?.checked;
+ if(!await confirmDlg('导入备份','将用 <b>'+esc(file.name)+'</b> 覆盖当前设置/节点/compose'+(withAuth?'，<b>并恢复管理员账号（之后需重新登录）</b>':'（不恢复管理员账号）')+'。导入前全量校验，非法包整包拒绝；旧文件留 .bak。确认？',
+   {danger:true,confirmText:'导入'}))return;
+ const res=$('#backup-result');if(res)res.textContent='校验并导入中…';
+ const fd=new FormData();fd.append('file',file);fd.append('confirm','1');
+ if(withAuth)fd.append('restore_auth','1');
+ const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),60000);
+ try{const r=await fetch('/api/backup/import',{method:'POST',headers:{'X-Tesen-Request':'1'},body:fd,signal:ctl.signal});
+  const d=await r.json().catch(()=>({}));
+  if(!r.ok)throw new Error(d.error||('HTTP '+r.status));
+  toast('备份已导入：'+(d.restored||[]).join('、'));
+  if(res)res.textContent='已恢复：'+(d.restored||[]).join('、');
+  loadAudit();
+  if(d.relogin){toast('管理员账号已恢复，请重新登录','warn');setTimeout(()=>location.reload(),1500)}
+  else setTimeout(()=>{if(tab==='settings')loadSettings()},800);
+ }catch(e){const msg=e&&e.name==='AbortError'?'导入超时（60 秒），请确认服务状态后重试':e.message;
+  toast('导入失败：'+msg,'err');if(res)res.textContent='导入失败：'+msg}
+ finally{clearTimeout(tm)}}
 async function loadTG(g){try{const d=await api('/api/tg');
   if(g!==undefined&&g!==gen)return;const el=$('#tgstate');if(!el)return;
   el.textContent=d.configured?('bot @'+d.bot_name+(d.bound?(' · 已绑定 '+(d.username?'@'+d.username:d.chat_id)):' · 未绑定')):'未配置（功能关闭）'}

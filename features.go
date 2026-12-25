@@ -8,12 +8,10 @@ package main
 // custom links), config backup export.
 
 import (
-	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -49,17 +47,25 @@ type appSettings struct {
 	LastAutoRun string `json:"last_auto_run,omitempty"`
 	// 自动更新当日尝试状态落盘：重启/升级不重置，
 	// 避免 attempt 回到 1 反复发「将重试」通知刷屏。
-	AutoAttemptDay      string  `json:"auto_attempt_day,omitempty"`
-	AutoAttempts        int     `json:"auto_attempts,omitempty"`
-	AutoLastAttemptUnix int64   `json:"auto_last_attempt_unix,omitempty"`
-	AlertEnabled        bool    `json:"alert_enabled"`
-	AlertCPUPct         float64 `json:"alert_cpu_pct"`
-	AlertMemPct         float64 `json:"alert_mem_pct"`
-	// CPU 上限合计守线（%）：每台主机各自设置，默认 26（FNAS 封禁线口径）；
-	// Jio 等无此限制的主机可改大（如 100）。整机告警随之平移（守线-1 预警 / +2 紧急）。
-	CPULimitGuardPct    float64 `json:"cpu_limit_guard_pct"`
-	SelfAutoUpdate      bool    `json:"self_auto_update"` // Tesen 自身自动更新（GHCR）
-	SelfLastAttemptUnix int64   `json:"self_last_attempt_unix,omitempty"`
+	AutoAttemptDay      string `json:"auto_attempt_day,omitempty"`
+	AutoAttempts        int    `json:"auto_attempts,omitempty"`
+	AutoLastAttemptUnix int64  `json:"auto_last_attempt_unix,omitempty"`
+	AlertEnabled        bool   `json:"alert_enabled"`
+	// B1 开关拆分：整机守线 vs 容器/健康告警独立开关；
+	// nil=旧设置，跟随 AlertEnabled（见 bgroup.go hostAlertOn）。
+	HostAlertEnabled      *bool    `json:"host_alert_enabled,omitempty"`
+	ContainerAlertEnabled *bool    `json:"container_alert_enabled,omitempty"`
+	AlertCPUPct           float64  `json:"alert_cpu_pct"`
+	AlertMemPct           float64  `json:"alert_mem_pct"`
+	AlertDiskPct          *float64 `json:"alert_disk_pct,omitempty"` // nil=默认 90，0=关
+	// CPU 上限合计守线（%）：每台主机各自设置，默认 26（本机封禁线口径）；
+	// 无此限制的主机可改大（如 100）。整机告警随之平移（守线-1 预警 / +2 紧急）。
+	CPULimitGuardPct float64 `json:"cpu_limit_guard_pct"`
+	SelfAutoUpdate   bool    `json:"self_auto_update"` // Tesen 自身自动更新（GHCR）
+	// PublicHost：对外访问地址 host[:port]（安装命令/Agent 更新
+	// 回连用）；留空=用请求 Host，后台自动更新留空则跳过推送。
+	PublicHost          string `json:"public_host,omitempty"`
+	SelfLastAttemptUnix int64  `json:"self_last_attempt_unix,omitempty"`
 }
 
 var (
@@ -72,7 +78,7 @@ func settingsFile() string { return filepath.Join(dataDir, "settings.json") }
 
 // loadSettings：加载设置
 func loadSettings() {
-	raw, err := os.ReadFile(settingsFile())
+	raw, _, err := readStateFile(settingsFile())
 	if err == nil {
 		_ = json.Unmarshal(raw, &settings)
 	}
@@ -87,7 +93,7 @@ func saveSettingsLocked() error {
 		return err
 	}
 	raw, _ := json.MarshalIndent(settings, "", "  ")
-	return os.WriteFile(settingsFile(), raw, 0o600)
+	return atomicWriteFile(settingsFile(), raw, 0o600)
 }
 
 // hhmmRe：时:分格式校验正则
@@ -135,6 +141,17 @@ func validateSettings(s *appSettings) error {
 	}
 	if s.AlertMemPct < 0 || s.AlertMemPct > 100 {
 		return fmt.Errorf("内存告警阈值应在 0-100（0=该项不告警）")
+	}
+	if s.AlertDiskPct != nil && (*s.AlertDiskPct < 0 || *s.AlertDiskPct > 100) {
+		return fmt.Errorf("磁盘告警阈值应在 0-100（0=不告警）")
+	}
+	// B1：拆分开关已设置时，总开关与之同步（旧客户端兼容）
+	if s.HostAlertEnabled != nil || s.ContainerAlertEnabled != nil {
+		s.AlertEnabled = hostAlertOn(*s) || containerAlertOn(*s)
+	}
+	s.PublicHost = strings.TrimSpace(s.PublicHost)
+	if err := validatePublicHost(s.PublicHost); err != nil {
+		return err
 	}
 	s.NotifyWebhook = strings.TrimSpace(s.NotifyWebhook)
 	if s.NotifyWebhook != "" && !validHTTPURL(s.NotifyWebhook) {
@@ -197,9 +214,11 @@ func apiSettings(w http.ResponseWriter, r *http.Request) {
 		settings = s
 		if err := saveSettingsLocked(); err != nil {
 			settings = prev
+			auditFail("settings.save", "", err)
 			writeJSON(w, 500, map[string]any{"error": "设置落盘失败: " + err.Error()})
 			return
 		}
+		auditOK("settings.save", "")
 		writeJSON(w, 200, settings)
 		return
 	}
@@ -566,6 +585,7 @@ func apiSystem(w http.ResponseWriter, r *http.Request) {
 		out["cpu_pct"] = pct
 	}
 	out["local_meta"] = localMetaSnapshot().out()
+	out["public_host"] = publicHostSetting()
 	writeJSON(w, 200, out)
 }
 
@@ -841,6 +861,12 @@ func apiComposeFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]any{"error": "内容为空，拒绝保存（防误清空）"})
 		return
 	}
+	// C 组：保存前 YAML 结构校验，不过整份拒绝、不写盘不备份
+	if err := validateComposeYAML(body.Content); err != nil {
+		auditFail("compose.save", name, err)
+		writeJSON(w, 400, map[string]any{"error": "YAML 校验失败，未保存: " + err.Error()})
+		return
+	}
 	if f == "" {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			writeJSON(w, 502, map[string]any{"error": err.Error()})
@@ -857,10 +883,13 @@ func apiComposeFile(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := os.WriteFile(f, []byte(body.Content), 0o644); err != nil {
+	// 原子写 + 0600（compose 常含密钥；临时文件+fsync+rename）
+	if err := writeFileSync(f, []byte(body.Content), 0o600); err != nil {
+		auditFail("compose.save", name, err)
 		writeJSON(w, 502, map[string]any{"error": err.Error()})
 		return
 	}
+	auditOK("compose.save", name)
 	writeJSON(w, 200, map[string]any{"ok": true, "note": "已保存（原文件已备份）；生效需重建对应容器"})
 }
 
@@ -904,8 +933,14 @@ func apiComposeAction(w http.ResponseWriter, r *http.Request) {
 		done = append(done, c.Name)
 	}
 	if len(done) == 0 {
+		auditFail("compose."+action, name, fmt.Errorf("全部失败"))
 		writeJSON(w, 502, map[string]any{"error": "全部失败", "done": done, "failed": failed})
 		return
+	}
+	if len(failed) > 0 {
+		auditFail("compose."+action, name, fmt.Errorf("成功 %d 失败 %d", len(done), len(failed)))
+	} else {
+		auditOK("compose."+action, name)
 	}
 	writeJSON(w, 200, map[string]any{"ok": len(failed) == 0, "done": done, "failed": failed})
 }
@@ -1180,14 +1215,18 @@ func apiContainerDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	name := strings.TrimPrefix(ci.Name, "/")
 	if name == selfName || name == "Tesea" {
+		auditFail("container.delete", name, fmt.Errorf("拒绝删除受保护容器"))
 		writeJSON(w, 400, map[string]any{"error": "拒绝删除 " + name})
 		return
 	}
 	code, raw, err := dockerDo(ctx, "DELETE", "/containers/"+url.PathEscape(id)+"?force=1", nil)
 	if err != nil || code >= 300 {
+		auditFail("container.delete", name, fmt.Errorf("删除失败 %d %s", code, strings.TrimSpace(string(raw))))
 		writeJSON(w, 502, map[string]any{"error": fmt.Sprintf("删除失败 %d %s", code, strings.TrimSpace(string(raw)))})
 		return
 	}
+	auditOK("container.delete", name)
+	clearPerfCaches()
 	writeJSON(w, 200, map[string]any{"ok": true, "name": name})
 }
 
@@ -1234,40 +1273,4 @@ func apiContainerInspect(w http.ResponseWriter, r *http.Request) {
 	}
 	raw, _ := json.MarshalIndent(full, "", "  ")
 	writeJSON(w, 200, map[string]any{"json": string(raw)})
-}
-
-// ---------- backup export ----------
-// apiBackup：接口：导出备份（设置+全部 compose 打包）
-func apiBackup(w http.ResponseWriter, r *http.Request) {
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
-	// The export can contain secrets (webhook, compose env) — say
-	// so inside the archive as well as in the UI confirm (P2-11).
-	if fw, err := zw.Create("_警告-含敏感信息.txt"); err == nil {
-		_, _ = fw.Write([]byte("本备份含 settings.json 与各 compose 文件，可能包含 webhook 地址、" +
-			"环境变量密码等敏感信息。请妥善保管，不要外传。\n"))
-	}
-	if raw, err := os.ReadFile(settingsFile()); err == nil {
-		fw, _ := zw.Create("settings.json")
-		_, _ = fw.Write(raw)
-	}
-	entries, _ := os.ReadDir(stackDir)
-	for _, e := range entries {
-		if fi, err := e.Info(); err != nil || !fi.IsDir() {
-			continue
-		}
-		if _, err := safeStackPath(e.Name()); err != nil {
-			continue
-		}
-		if f := composeFiles(filepath.Join(stackDir, e.Name())); f != "" {
-			if raw, err := os.ReadFile(f); err == nil {
-				fw, _ := zw.Create(e.Name() + "/" + filepath.Base(f))
-				_, _ = fw.Write(raw)
-			}
-		}
-	}
-	_ = zw.Close()
-	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition", "attachment; filename=tesen-backup-"+time.Now().Format("20060102")+".zip")
-	_, _ = io.Copy(w, &buf)
 }
