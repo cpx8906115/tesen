@@ -53,23 +53,6 @@ type errText string
 
 func (e errText) Error() string { return string(e) }
 
-// isProtectedPath：是否系统关键目录本身（含符号链接解析后）
-func isProtectedPath(p string) bool {
-	for _, root := range fileProtectedRoots {
-		if p == root {
-			return true
-		}
-	}
-	if real, err := filepath.EvalSymlinks(p); err == nil {
-		for _, root := range fileProtectedRoots {
-			if real == root {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // resolveNodePath 解析符号链接（最深已存在祖先 + 剩余段）后复检
 // 禁止根目录。B10：原来只做词法校验，/tmp/x -> /proc 的链接可绕过
 // /proc /sys /dev 禁访，指向 /etc 的目录链接可绕过关键目录保护。

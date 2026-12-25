@@ -10,7 +10,6 @@ import (
 	"crypto/cipher"
 	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -663,10 +662,12 @@ func parseBackupZip(raw []byte) (*backupData, error) {
 			if err := json.Unmarshal(content, &a); err != nil {
 				return nil, fmt.Errorf("auth.json 不是合法 JSON: %v", err)
 			}
-			if a.Hash == "" || a.Salt == "" || len(a.Secret) < 16 {
-				return nil, fmt.Errorf("auth.json 缺 hash/salt/secret，拒绝恢复")
+			if a.Hash == "" || len(a.Secret) < 16 {
+				return nil, fmt.Errorf("auth.json 缺 hash/secret，拒绝恢复")
 			}
-			if hb, err := hex.DecodeString(a.Hash); err != nil || len(hb) != 32 {
+			// bcrypt 新格式或旧版 SHA256 hex（旧备份）均可恢复，
+			// 旧格式登录成功后透明升级 bcrypt。
+			if !validStoredHash(&a) {
 				return nil, fmt.Errorf("auth.json 密码哈希格式不合法，拒绝恢复")
 			}
 			bd.Auth = &a

@@ -53,8 +53,6 @@ func alertDiskPctOf(s appSettings) float64 {
 	return 90
 }
 
-func boolPtr(b bool) *bool { return &b }
-
 // fmtUptime：运行时长人读格式（告警文案用）
 func fmtUptime(d time.Duration) string {
 	if d < 0 {

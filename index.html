@@ -26,7 +26,8 @@ html[data-theme=light]{color-scheme:light;--bg:#f5f3ee;--bg2:#ede9df;--card:#fff
 --shadow-lg:0 24px 48px rgba(74,52,16,.22);--shadow-card:0 2px 10px rgba(74,52,16,.09),0 1px 3px rgba(74,52,16,.07);
 --term-bg:#171a20;--term-tx:#d7dee9}
 *{box-sizing:border-box}
-body{margin:0;color:var(--tx);line-height:1.55;min-height:100dvh;-webkit-text-size-adjust:100%;
+html{overflow-x:hidden}
+body{margin:0;color:var(--tx);line-height:1.55;min-height:100dvh;overflow-x:hidden;-webkit-text-size-adjust:100%;
 -webkit-tap-highlight-color:transparent;letter-spacing:.01em;font-size:14.5px;
 font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","PingFang SC","Microsoft YaHei","Noto Sans SC",sans-serif;
 background:radial-gradient(1100px 380px at 18% -140px,rgba(240,168,50,.1),transparent 60%),
@@ -1095,19 +1096,28 @@ async function act(id,action,name,self){
   toast(name+' 已'+label);
   if(g===gen)setTimeout(()=>{if(g===gen&&tab==='containers')loadContainers()},800)}
  catch(e){toast(e.message,'err')}}
-function showProgress(title,key){
+function showProgress(title,key,onDone){
  const entry=requestModal(()=>{const r=$('#modal-root');
  r.innerHTML=`<div class="modal-scrim"></div><div class="modal" role="dialog" aria-modal="true">
  <div class="mt"><span class="mic">${icon('download',18)}</span>${esc(title)}</div>
  <div class="mb"><div id="updstage">准备中…</div><div class="updbar"><i id="updbar" style="width:2%"></i></div>
  <div id="upddetail" style="opacity:.75;font-size:13px"></div></div></div>`;
  r.classList.add('on')});
+ /* Single poller (B8): recreate() used to run a second
+    1.5s poll of the same endpoint beside this 700ms one.
+    onDone(progress) fires once when the job reports done;
+    the 15-minute cap matches the old recreate loop. */
+ let ticks=0,done=false;
  const timer=setInterval(async()=>{try{const d=await api('/api/update-progress?key='+encodeURIComponent(key));
-  if(!d.found)return;const pr=d.progress;
-  const b=$('#updbar'),st=$('#updstage'),dt=$('#upddetail');
-  if(b)b.style.width=Math.max(2,pr.percent)+'%';
-  if(st)st.textContent=pr.stage+' '+pr.percent+'%';
-  if(dt)dt.textContent=pr.detail||'';
+  ticks++;
+  if(d&&d.found){const pr=d.progress;
+   const b=$('#updbar'),st=$('#updstage'),dt=$('#upddetail');
+   if(b)b.style.width=Math.max(2,pr.percent)+'%';
+   if(st)st.textContent=pr.stage+' '+pr.percent+'%';
+   if(dt)dt.textContent=pr.detail||'';
+   if(pr.done&&!done){done=true;clearInterval(timer);if(onDone)onDone(pr);return}}
+  if(ticks>1200&&!done){done=true;clearInterval(timer);
+   if(onDone)onDone({done:true,error:'',timeout:true})}
  }catch(e){}},700);
  return ()=>{clearInterval(timer);entry.cancelled=true;if(modalOpen&&$('#updbar'))closeModal(null)};
 }
@@ -1123,18 +1133,19 @@ async function recreate(id,name,self,isUpdate){
   }catch(e){closeP();toast(e.message,'err')}
   return}
  if(!await confirmDlg(isUpdate?'更新容器':'拉取并重建',`${isUpdate?'拉取新镜像并按原参数重建':'拉取最新镜像并按原参数重建'} <b>${esc(name)}</b>？期间服务短暂中断，失败自动回滚。`,{confirmText:isUpdate?'更新':'重建'}))return;
- const g=gen;const closeP=showProgress((isUpdate?'更新 ':'重建 ')+name,name);
+ const g=gen;
+ let closeP=()=>{};
+ const finished=new Promise(resolve=>{
+  closeP=showProgress((isUpdate?'更新 ':'重建 ')+name,name,resolve)});
  try{await api(`/api/containers/${encodeURIComponent(id)}/recreate`,{method:'POST',timeoutMs:600000});
-  // 后台重建：轮询进度到完成（关页面也不影响后台）
-  for(let i=0;i<600;i++){await new Promise(r=>setTimeout(r,1500));
-   let d=null;try{d=await api('/api/update-progress?key='+encodeURIComponent(name))}catch(e){}
-   if(d&&d.found&&d.progress.done){closeP();
-    if(d.progress.error){toast(d.progress.error,'err')}
-    else{const c=containers.find(x=>x.id===id);if(c)delete updates[c.image];
-     toast(name+(isUpdate?' 更新完成':' 重建完成'));
-     if(g===gen&&tab==='containers')loadContainers()}
-    return}}
-  closeP();toast(name+' 重建仍在后台进行，稍后刷新查看','warn')}
+  // 后台重建：showProgress 单轮询到完成（关页面也不影响后台）
+  const pr=await finished;
+  closeP();
+  if(pr.timeout){toast(name+' 重建仍在后台进行，稍后刷新查看','warn');return}
+  if(pr.error){toast(pr.error,'err')}
+  else{const c=containers.find(x=>x.id===id);if(c)delete updates[c.image];
+   toast(name+(isUpdate?' 更新完成':' 重建完成'));
+   if(g===gen&&tab==='containers')loadContainers()}}
  catch(e){closeP();toast(e.message,'err')}}
 async function delContainer(id,name){
  if(!await confirmDlg('删除容器',`删除容器 <b>${esc(name)}</b>？数据卷不删，容器配置丢失不可恢复。`,{danger:true,confirmText:'删除'}))return;
@@ -1255,7 +1266,9 @@ const LV_LABEL={error:'ERROR',warn:'WARN',info:'INFO',debug:'DEBUG',other:'其�
 function shownLogLines(){const q=($('#logq')?.value||'').toLowerCase();
  return logLines.filter(l=>(logLevel==='all'||l._lv===logLevel)
   &&(!q||(l.text||'').toLowerCase().includes(q)||cleanLogText(l).toLowerCase().includes(q)||fmtLogTS(l.ts).includes(q)))}
+let logBusy=false;
 async function fetchLogs(){const id=logId,g=gen,seq=++logSeq;if(!id)return;
+ logBusy=true;
  /* 带容器名，后端按名解析当前 ID（旧 ID 重建后失效）；回写新 ID */
  try{const ctl=new AbortController();const tm=setTimeout(()=>ctl.abort(),20000);
   const d=await api(`/api/containers/${encodeURIComponent(id)}/logs?tail=${logTail}&name=${encodeURIComponent(logName||'')}`,{signal:ctl.signal}).finally(()=>clearTimeout(tm));
@@ -1266,7 +1279,8 @@ async function fetchLogs(){const id=logId,g=gen,seq=++logSeq;if(!id)return;
    :(d.logs||'').split('\n').filter(x=>x!=='').map(x=>({text:x}));
   logLines.forEach(l=>{l._p=parseLogText(l.text||'');l._lv=logLevelOf(l)});renderLogs()}
  catch(e){if(id!==logId||g!==gen||seq!==logSeq)return;const p=$('#logpre');
-  if(p)p.innerHTML='日志加载失败：'+esc(e.name==='AbortError'?'超时（20 秒）':e.message)+' <button class="sm" onclick="fetchLogs()">重试</button>'}}
+  if(p)p.innerHTML='日志加载失败：'+esc(e.name==='AbortError'?'超时（20 秒）':e.message)+' <button class="sm" onclick="fetchLogs()">重试</button>'}
+ finally{if(seq===logSeq)logBusy=false}}
 function highlightLog(text,q){let h=esc(text);if(!q)return h;
  const re=new RegExp('('+q.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+')','gi');
  return h.replace(re,'<mark>$1</mark>')}
@@ -1327,7 +1341,10 @@ async function clearLogs(){if(!logId)return;
   logStick=true;setTimeout(fetchLogs,600);setTimeout(fetchLogs,2000)}
  catch(e){toast(e.status===404?'容器已重建或不存在，请刷新页面后重试':'清空失败：'+e.message,'err')}}
 function toggleFollow(){stopLog();const f=$('#follow');
- if(f&&f.checked)logTimer=setInterval(fetchLogs,3000)}
+ /* Busy guard (B8): a slow log fetch (20s timeout) must not
+    stack overlapping follow polls behind it. */
+ if(f&&f.checked)logTimer=setInterval(()=>{
+  if(!logBusy&&!document.hidden)fetchLogs()},3000)}
 function stopLog(){if(logTimer){clearInterval(logTimer);logTimer=null}}
 /* ---------- Agent 节点（本机先渲染，节点异步） ---------- */
 
@@ -1422,7 +1439,7 @@ function startTraf(g){stopTraf();
        if(ce&&n.status)ce.textContent=pctTxt(n.status.cpu_pct)}}}
     renderNodeOverview()}
   }catch(e){}finally{trafBusy=false}
- },2000)}
+ },5000)}
 const nodeExpand={};try{Object.assign(nodeExpand,JSON.parse(localStorage.getItem('tesen-node-expand')||'{}'))}catch(e){}
 function toggleNodeFold(key,ev){if(ev)ev.stopPropagation();
  const card=document.querySelector(`[data-nodecard="${key}"]`);if(!card)return;
@@ -1710,6 +1727,7 @@ async function copyAgentCmd(){if(!window._installCode)await fetchInstallCode();c
  toast('命令已复制（含完整令牌）');
  if(btn){btn.classList.add('copied');btn.innerHTML=icon('check',14)+'已复制';
   setTimeout(()=>{if(btn.isConnected){btn.classList.remove('copied');btn.innerHTML=icon('copy',14)+'复制命令'}},1600)}}
+// 同步点：与 update.go 的 versionNewer 同一逻辑（3 段、前缀数字），改一处同步另一处
 function verNewer(a,b){const pa=String(a||'').split('.'),pb=String(b||'').split('.');
  for(let i=0;i<3;i++){const x=parseInt(pa[i])||0,y=parseInt(pb[i])||0;if(x!==y)return x>y}return false}
 async function updateNode(id,name,btn){const g=gen;

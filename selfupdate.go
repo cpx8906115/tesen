@@ -70,6 +70,95 @@ func ghcrLatestVersionFetch(ctx context.Context) (string, error) {
 	return best, nil
 }
 
+// ghcrManifestDigest：HEAD manifest 拿 Docker-Content-Digest。
+func ghcrManifestDigest(ctx context.Context, tag string) (string, error) {
+	tokReq, _ := http.NewRequestWithContext(ctx, "GET",
+		"https://ghcr.io/token?service=ghcr.io&scope=repository:cpx8906115/tesen:pull", nil)
+	resp, err := registryClient.Do(tokReq)
+	if err != nil {
+		return "", err
+	}
+	var tok struct {
+		Token string `json:"token"`
+	}
+	_ = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&tok)
+	resp.Body.Close()
+	if tok.Token == "" {
+		return "", fmt.Errorf("GHCR 匿名令牌获取失败")
+	}
+	req, _ := http.NewRequestWithContext(ctx, "HEAD",
+		"https://ghcr.io/v2/cpx8906115/tesen/manifests/"+url.PathEscape(tag), nil)
+	req.Header.Set("Authorization", "Bearer "+tok.Token)
+	req.Header.Set("Accept", "application/vnd.oci.image.index.v1+json, "+
+		"application/vnd.docker.distribution.manifest.list.v2+json, "+
+		"application/vnd.oci.image.manifest.v1+json, "+
+		"application/vnd.docker.distribution.manifest.v2+json")
+	resp, err = registryClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return "", fmt.Errorf("GHCR manifest HTTP %d", resp.StatusCode)
+	}
+	digest := resp.Header.Get("Docker-Content-Digest")
+	if !strings.HasPrefix(digest, "sha256:") {
+		return "", fmt.Errorf("GHCR 未返回有效 digest")
+	}
+	return digest, nil
+}
+
+// verifyPulledDigest：本地镜像 RepoDigests 必须含期望 digest。
+func verifyPulledDigest(ctx context.Context, image, wantDigest string) error {
+	var img struct {
+		RepoDigests []string `json:"RepoDigests"`
+	}
+	if err := dockerJSON(ctx, "GET", "/images/"+image+"/json", nil, &img); err != nil {
+		return fmt.Errorf("拉取后查询镜像失败: %w", err)
+	}
+	for _, rd := range img.RepoDigests {
+		if strings.HasSuffix(rd, "@"+wantDigest) {
+			return nil
+		}
+	}
+	return fmt.Errorf("镜像 digest 校验不通过（期望 %s，本地 %v），已中止自更新", wantDigest, img.RepoDigests)
+}
+
+// watchSelfUpdateResult 等 helper 结果落盘后释放自更新锁。
+// 结果文件在本次启动后被写入、或计划文件消失（helper 已
+// 收尾）即释放；10 分钟超时兜底释放并告警，避免永久锁死。
+func watchSelfUpdateResult() {
+	start := time.Now()
+	deadline := start.Add(10 * time.Minute)
+	for time.Now().Before(deadline) {
+		if info, err := os.Stat(selfResultFile()); err == nil &&
+			info.ModTime().After(start.Add(-time.Second)) {
+			selfUpdating.Store(false)
+			return
+		}
+		if _, err := os.Stat(selfPlanFile()); os.IsNotExist(err) &&
+			time.Since(start) > 5*time.Second {
+			selfUpdating.Store(false)
+			return
+		}
+		time.Sleep(2 * time.Second)
+	}
+	log.Printf("⚠ 自更新结果 10 分钟未落盘，释放自更新锁（请检查 helper/计划文件）")
+	selfUpdating.Store(false)
+}
+
+// resumeSelfUpdateWatch：进程启动时若计划文件还在（helper
+// 正在重建本容器或上次崩在半路），先占住自更新锁等结果，
+// 防新进程立刻又启动一次自更新。
+func resumeSelfUpdateWatch() {
+	if _, err := os.Stat(selfPlanFile()); err == nil {
+		if selfUpdating.CompareAndSwap(false, true) {
+			log.Printf("检测到未完成的自更新计划，等待 helper 结果落盘")
+			go watchSelfUpdateResult()
+		}
+	}
+}
+
 func isVersionTag(t string) bool {
 	parts := strings.Split(t, ".")
 	if len(parts) != 3 {
@@ -196,7 +285,18 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 	if !selfUpdating.CompareAndSwap(false, true) {
 		return "", fmt.Errorf("自更新已在进行中")
 	}
-	defer selfUpdating.Store(false)
+	// 锁持有到 helper 结果落盘（A组竞态修复）：此前函数一返回
+	// 就释放，helper 还在重建时第二次自更新能并发启动，两个
+	// helper 抢改名/重建。失败路径立即释放；成功启动 helper
+	// 后由 watcher 等结果文件出现（或超时）再释放。新进程
+	// 启动时若计划文件还在，同样先占锁（见 watchSelfUpdateResult
+	// 的启动调用）。
+	helperStarted := false
+	defer func() {
+		if !helperStarted {
+			selfUpdating.Store(false)
+		}
+	}()
 	latest, err := ghcrLatestVersion(ctx)
 	if err != nil {
 		return "", fmt.Errorf("检查最新版失败: %w", err)
@@ -214,12 +314,23 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 		return "", fmt.Errorf("读取自身容器失败: %w", err)
 	}
 	newImage := selfGHCRImage + ":" + latest
+	// 拉取前先向 GHCR 要该标签的 manifest digest，拉完校验
+	// 本地镜像 RepoDigests 含此 digest（A组）：标签在拉取
+	// 窗口内被挪动/中间人换镜像都会在此中止，不进 helper。
+	wantDigest, err := ghcrManifestDigest(ctx, latest)
+	if err != nil {
+		return "", fmt.Errorf("获取 GHCR 镜像 digest 失败: %w", err)
+	}
 	setProgress(selfName, selfName, "拉取镜像", newImage, 2, false, "")
 	if err := pullImageProgress(ctx, newImage, func(pct int, detail string) {
 		setProgress(selfName, selfName, "拉取镜像", detail, 2+pct*68/100, false, "")
 	}); err != nil {
 		setProgress(selfName, selfName, "拉取失败", newImage, 0, true, err.Error())
 		return "", fmt.Errorf("拉取失败: %w", err)
+	}
+	if err := verifyPulledDigest(ctx, newImage, wantDigest); err != nil {
+		setProgress(selfName, selfName, "digest 校验失败", newImage, 0, true, err.Error())
+		return "", err
 	}
 	// 找数据卷与 docker.sock 的宿主机源路径，helper 要挂同样的
 	dataSrc, sockSrc := "", sockPath
@@ -286,6 +397,8 @@ func startSelfUpdate(ctx context.Context, force bool) (string, error) {
 	}
 	setProgress(selfName, selfName, "重建自身容器", "helper 已启动，页面将短暂断开", 80, false, "")
 	log.Printf("self-update: helper started, %s -> %s", version, latest)
+	helperStarted = true
+	go watchSelfUpdateResult()
 	return latest, nil
 }
 

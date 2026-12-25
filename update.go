@@ -28,22 +28,34 @@ import (
 	"time"
 )
 
-// versionNewer：a 是否比 b 新（x.y.z 数字比较）
+// versionNewer：a 是否比 b 新（x.y.z 数字比较）。
+// 同步点：index.html 的 verNewer 是同一逻辑的 JS 版（前端
+// 判断节点可否更新），改这里必须同步改那边，反之亦然；
+// cgroup_test.go 的一致性测试钉住两边语义（3 段、前缀
+// 数字解析，如 "50-dev" 按 50 算，与 JS parseInt 一致）。
 func versionNewer(a, b string) bool {
 	pa, pb := strings.Split(a, "."), strings.Split(b, ".")
 	for i := 0; i < 3; i++ {
-		var x, y int
-		if i < len(pa) {
-			x, _ = strconv.Atoi(pa[i])
-		}
-		if i < len(pb) {
-			y, _ = strconv.Atoi(pb[i])
-		}
+		x, y := versionSeg(pa, i), versionSeg(pb, i)
 		if x != y {
 			return x > y
 		}
 	}
 	return false
+}
+
+// versionSeg：第 i 段的前缀数字（无数字/缺段为 0）。
+func versionSeg(parts []string, i int) int {
+	if i >= len(parts) {
+		return 0
+	}
+	s := parts[i]
+	n := 0
+	for n < len(s) && s[n] >= '0' && s[n] <= '9' {
+		n++
+	}
+	v, _ := strconv.Atoi(s[:n])
+	return v
 }
 
 // ---------- agent side ----------
@@ -104,8 +116,11 @@ func agentUpdateStartupCheck() {
 }
 
 // agentSelfUpdate：下载校验并替换自身二进制，成功后 exec 重启。
-// base 为主节点地址，wantVersion/sha 为目标版本与对应架构二进制哈希。
-func agentSelfUpdate(base, wantVersion, wantSHA string) error {
+// base 为主节点地址，wantVersion/sha 为目标版本与对应架构二进制
+// 哈希，sig 为主节点对 (版本+名+哈希) 的 ed25519 签名（base64）。
+// 验签在下载前做：签名不过连下载都不发起（A组）。旧版 Agent
+// 不验签，可直接升到带签名的版本，之后强制验签。
+func agentSelfUpdate(base, wantVersion, wantSHA, sig string) error {
 	if !agentUpdateMu.TryLock() {
 		return fmt.Errorf("更新进行中")
 	}
@@ -122,6 +137,10 @@ func agentSelfUpdate(base, wantVersion, wantSHA string) error {
 	}
 	if _, err := hex.DecodeString(wantSHA); err != nil {
 		return fmt.Errorf("校验值无效")
+	}
+	binName := "tesen-" + runtime.GOOS + "-" + runtime.GOARCH
+	if !verifyAgentSignature(wantVersion, binName, wantSHA, sig) {
+		return fmt.Errorf("新版签名校验不通过，已拒绝更新（主节点签名密钥可能已更换，请在目标机重跑一次安装命令）")
 	}
 	exe, err := os.Executable()
 	if err != nil {
@@ -195,14 +214,15 @@ func agentSelfUpdate(base, wantVersion, wantSHA string) error {
 // apiAgentUpdate：Agent 接口：主节点推送更新（令牌鉴权）
 func apiAgentUpdate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Base    string `json:"base"`
-		Version string `json:"version"`
-		SHA256  string `json:"sha256"`
+		Base      string `json:"base"`
+		Version   string `json:"version"`
+		SHA256    string `json:"sha256"`
+		Signature string `json:"signature"`
 	}
 	if !readJSONLimit(w, r, &body, 4096) {
 		return
 	}
-	if err := agentSelfUpdate(body.Base, body.Version, body.SHA256); err != nil {
+	if err := agentSelfUpdate(body.Base, body.Version, body.SHA256, body.Signature); err != nil {
 		writeJSON(w, 400, map[string]any{"error": err.Error()})
 		return
 	}
@@ -231,18 +251,21 @@ func agentUpdateLoop() {
 			}
 			defer resp.Body.Close()
 			var v struct {
-				Version string            `json:"version"`
-				SHA256  map[string]string `json:"sha256"`
+				Version    string            `json:"version"`
+				SHA256     map[string]string `json:"sha256"`
+				Signatures map[string]string `json:"signatures"`
 			}
 			if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&v) != nil {
 				return
 			}
 			sha := v.SHA256[runtime.GOOS+"-"+runtime.GOARCH]
+			sig := v.Signatures[runtime.GOOS+"-"+runtime.GOARCH]
 			if sha == "" && runtime.GOOS == "linux" {
 				sha = v.SHA256[runtime.GOARCH]
+				sig = v.Signatures[runtime.GOARCH]
 			}
 			if versionNewer(v.Version, version) && sha != "" {
-				if err := agentSelfUpdate(base, v.Version, sha); err != nil {
+				if err := agentSelfUpdate(base, v.Version, sha, sig); err != nil {
 					log.Printf("agent auto update: %v", err)
 				}
 			}
@@ -252,9 +275,6 @@ func agentUpdateLoop() {
 }
 
 // ---------- main side ----------
-
-// agentBinPath：托管的 Agent 二进制路径（同 apiAgentBin 口径）
-func agentBinPath(arch string) string { return agentBinPathOS("linux", arch) }
 
 func agentBinPathOS(goos, arch string) string {
 	name := "tesen-" + goos + "-" + arch
@@ -266,9 +286,6 @@ func agentBinPathOS(goos, arch string) string {
 	}
 	return path
 }
-
-// agentBinSHA：托管二进制 SHA256
-func agentBinSHA(arch string) (string, error) { return agentBinSHAOS("linux", arch) }
 
 func agentBinSHAOS(goos, arch string) (string, error) {
 	f, err := os.Open(agentBinPathOS(goos, arch))
@@ -289,6 +306,7 @@ func apiAgentVersion(w http.ResponseWriter, r *http.Request) {
 	// A2：只公布版本校验通过的二进制哈希；不一致的不公布，
 	// Agent 自检拿不到 sha 就不会更新，避免 D4 式自检失败循环。
 	shas := map[string]string{}
+	sigs := map[string]string{}
 	statuses := agentBinStatuses()
 	for _, s := range statuses {
 		if !s.OK {
@@ -296,11 +314,19 @@ func apiAgentVersion(w http.ResponseWriter, r *http.Request) {
 		}
 		key := strings.TrimPrefix(s.Name, "tesen-")
 		shas[key] = s.SHA256
+		if sig, err := signAgentBin(version, s.Name, s.SHA256); err == nil {
+			sigs[key] = sig
+		}
 		if strings.HasPrefix(key, "linux-") {
 			shas[strings.TrimPrefix(key, "linux-")] = s.SHA256
+			if sig, ok := sigs[key]; ok {
+				sigs[strings.TrimPrefix(key, "linux-")] = sig
+			}
 		}
 	}
+	pub, _ := signingPublicKey()
 	writeJSON(w, 200, map[string]any{"version": version, "sha256": shas,
+		"signatures": sigs, "signing_pubkey": pub,
 		"agent_bin_ok": agentBinsOK(), "agent_bins": statuses,
 		"warning": agentBinWarning()})
 }
@@ -309,9 +335,24 @@ func apiAgentVersion(w http.ResponseWriter, r *http.Request) {
 // 设置公开地址；都未设置返回 ""，后台自动更新据此跳过）
 func updateBase() string { return publicBaseURL(nil) }
 
+// nodePushLocks：按节点推送锁，手动推送与自动推送轮询
+// 不对同一节点并发推送（Agent 侧虽有 TryLock，主节点侧
+// 并发会互相误报失败/重复通知）。
+var nodePushLocks sync.Map // nodeID -> *sync.Mutex
+
+func nodePushLock(id string) *sync.Mutex {
+	m, _ := nodePushLocks.LoadOrStore(id, &sync.Mutex{})
+	return m.(*sync.Mutex)
+}
+
 // pushNodeUpdate：向远程 Agent 推送更新到主节点版本。
 // base 为 Agent 回连主节点的地址（公开地址/请求 Host）。
 func pushNodeUpdate(n node, base string) error {
+	lock := nodePushLock(n.ID)
+	if !lock.TryLock() {
+		return fmt.Errorf("该节点更新推送进行中")
+	}
+	defer lock.Unlock()
 	if base == "" {
 		return fmt.Errorf("未设置公开地址：请在设置里填「公开地址」（域名:端口），Agent 才能回连下载新版")
 	}
@@ -345,11 +386,15 @@ func pushNodeUpdate(n node, base string) error {
 	if err != nil {
 		return fmt.Errorf("主节点未打包 %s 二进制", arch)
 	}
+	sig, err := signAgentBin(version, "tesen-"+goos+"-"+arch, sha)
+	if err != nil {
+		return fmt.Errorf("签名失败: %w", err)
+	}
 	body, _ := json.Marshal(map[string]any{
-		"base": base, "version": version, "sha256": sha})
+		"base": base, "version": version, "sha256": sha, "signature": sig})
 	ctx, cancel = context.WithTimeout(context.Background(), 3*time.Minute)
 	defer cancel()
-	code, raw, err = nodeCallBody(ctx, n, "POST", "/agent/update", body)
+	code, raw, err = nodeCallBodyClient(ctx, nodeLongClient, n, "POST", "/agent/update", body)
 	if err != nil {
 		return fmt.Errorf("推送更新失败: %w", err)
 	}
@@ -411,6 +456,20 @@ func nodeAutoUpdateLoop() {
 			time.Sleep(10 * time.Minute)
 			continue
 		}
+		// 界限 map（C组）：键含版本号，旧版本键永不再用，
+		// 每轮清掉非当前版本的尝试/通知记录。
+		nodeUpdMu.Lock()
+		for k := range nodeUpdAttempt {
+			if !strings.HasSuffix(k, ":"+version) {
+				delete(nodeUpdAttempt, k)
+			}
+		}
+		for k := range nodeUpdNotified {
+			if !strings.Contains(k, ":"+version+":") {
+				delete(nodeUpdNotified, k)
+			}
+		}
+		nodeUpdMu.Unlock()
 		for _, n := range snapshot {
 			if !n.autoUpdateOn() {
 				continue

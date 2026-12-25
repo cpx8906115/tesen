@@ -15,6 +15,7 @@ package main
 import (
 	"context"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -75,6 +76,55 @@ func dockerProbe(ctx context.Context) (info struct {
 	return info, true
 }
 
+// procMem：/proc/meminfo 的 MemTotal/MemAvailable（字节）。
+// systemStatus 与 apiSystem 共用一份解析（C组去重）。
+func procMem() (total, avail int64, ok bool) {
+	raw, err := os.ReadFile("/proc/meminfo")
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 2 {
+			continue
+		}
+		kb, _ := strconv.ParseInt(f[1], 10, 64)
+		switch f[0] {
+		case "MemTotal:":
+			total, ok = kb*1024, true
+		case "MemAvailable:":
+			avail = kb * 1024
+		}
+	}
+	return total, avail, ok
+}
+
+// procLoadavg：/proc/loadavg 前三项（1/5/15 分钟负载）。
+func procLoadavg() (string, bool) {
+	raw, err := os.ReadFile("/proc/loadavg")
+	if err != nil {
+		return "", false
+	}
+	if f := strings.Fields(string(raw)); len(f) >= 3 {
+		return strings.Join(f[:3], " "), true
+	}
+	return "", false
+}
+
+// procUptimeSec：/proc/uptime 的开机秒数。
+func procUptimeSec() (int64, bool) {
+	raw, err := os.ReadFile("/proc/uptime")
+	if err != nil {
+		return 0, false
+	}
+	if f := strings.Fields(string(raw)); len(f) >= 1 {
+		if sec, err := strconv.ParseFloat(f[0], 64); err == nil {
+			return int64(sec), true
+		}
+	}
+	return 0, false
+}
+
 // systemStatus：系统节点信息（CPU/内存/磁盘/负载/流量/运行时间），
 // 免 Docker 二进制 Agent 与 Docker 节点共用。
 func systemStatus() map[string]any {
@@ -90,32 +140,14 @@ func systemStatus() map[string]any {
 			}
 		}
 	}
-	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			f := strings.Fields(line)
-			if len(f) < 2 {
-				continue
-			}
-			kb, _ := strconv.ParseInt(f[1], 10, 64)
-			switch f[0] {
-			case "MemTotal:":
-				out["mem_total"] = kb * 1024
-			case "MemAvailable:":
-				out["mem_available"] = kb * 1024
-			}
-		}
+	if total, avail, ok := procMem(); ok {
+		out["mem_total"], out["mem_available"] = total, avail
 	}
-	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
-		if f := strings.Fields(string(raw)); len(f) >= 3 {
-			out["loadavg"] = strings.Join(f[:3], " ")
-		}
+	if load, ok := procLoadavg(); ok {
+		out["loadavg"] = load
 	}
-	if raw, err := os.ReadFile("/proc/uptime"); err == nil {
-		if f := strings.Fields(string(raw)); len(f) >= 1 {
-			if sec, err := strconv.ParseFloat(f[0], 64); err == nil {
-				out["uptime_sec"] = int64(sec)
-			}
-		}
+	if sec, ok := procUptimeSec(); ok {
+		out["uptime_sec"] = sec
 	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(env("AGENT_DISK_PATH", "/"), &st); err == nil {
@@ -131,51 +163,73 @@ func systemStatus() map[string]any {
 	return out
 }
 
-var (
-	cpuMu       sync.Mutex
-	cpuPrevIdle uint64
-	cpuPrevTot  uint64
-	cpuPrevAt   time.Time
-)
+// cpuSampler：/proc/stat 两次采样算整机 CPU 使用率 %。
+// C组前有两套实现（状态页 cpuPct + 告警巡检 hostCPUPercent）
+// 各一份全局 prev，互不共享但解析重复；现合并为一套，
+// 每个调用方持自己的 sampler 实例，prev 不互相污染。
+type cpuSampler struct {
+	mu       sync.Mutex
+	prevIdle uint64
+	prevTot  uint64
+	prevAt   time.Time
+}
 
-// cpuPct：/proc/stat 两次采样算 CPU 使用率 %（首次/间隔太短返回 false）
-func cpuPct() (float64, bool) {
+// readCPUTotals：解析 /proc/stat 首行 cpu 的总/空闲 jiffies
+// （idle+iowait 为空闲）。
+func readCPUTotals() (idle, tot uint64, ok bool) {
 	raw, err := os.ReadFile("/proc/stat")
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		f := strings.Fields(line)
 		if len(f) < 5 || f[0] != "cpu" {
 			continue
 		}
-		var tot, idle uint64
 		for i, v := range f[1:] {
-			n, _ := strconv.ParseUint(v, 10, 64)
+			n, err := strconv.ParseUint(v, 10, 64)
+			if err != nil {
+				return 0, 0, false
+			}
 			tot += n
 			if i == 3 || i == 4 {
 				idle += n
 			}
 		}
-		now := time.Now()
-		cpuMu.Lock()
-		defer cpuMu.Unlock()
-		prevIdle, prevTot, prevAt := cpuPrevIdle, cpuPrevTot, cpuPrevAt
-		cpuPrevIdle, cpuPrevTot, cpuPrevAt = idle, tot, now
-		if prevTot == 0 || tot <= prevTot || now.Sub(prevAt) < 500*time.Millisecond {
-			return 0, false
-		}
-		pct := 100 * (1 - float64(idle-prevIdle)/float64(tot-prevTot))
-		if pct < 0 {
-			pct = 0
-		}
-		if pct > 100 {
-			pct = 100
-		}
-		return pct, true
+		return idle, tot, true
 	}
-	return 0, false
+	return 0, 0, false
 }
+
+// pct：距本 sampler 上次采样的 CPU %；首次/计数器回退/
+// 间隔 < minGap 时返回 false（但仍更新基准）。
+func (s *cpuSampler) pct(minGap time.Duration) (float64, bool) {
+	idle, tot, ok := readCPUTotals()
+	if !ok {
+		return 0, false
+	}
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prevIdle, prevTot, prevAt := s.prevIdle, s.prevTot, s.prevAt
+	s.prevIdle, s.prevTot, s.prevAt = idle, tot, now
+	if prevTot == 0 || tot <= prevTot || now.Sub(prevAt) < minGap {
+		return 0, false
+	}
+	pct := 100 * (1 - float64(idle-prevIdle)/float64(tot-prevTot))
+	if pct < 0 {
+		pct = 0
+	}
+	if pct > 100 {
+		pct = 100
+	}
+	return pct, true
+}
+
+var statusCPUSampler cpuSampler
+
+// cpuPct：状态页 CPU %（间隔太短不报，避免抖动）。
+func cpuPct() (float64, bool) { return statusCPUSampler.pct(500 * time.Millisecond) }
 
 // requireDocker：无 Docker 时容器接口明确报系统节点不支持
 func requireDocker(fn http.HandlerFunc) http.HandlerFunc {
@@ -259,6 +313,31 @@ var agentBinName = regexp.MustCompile(`^tesen-(linux|darwin)-(amd64|arm64)$`)
 // apiAgentBin：下载 Agent 二进制（AGENT_BIN_DIR，缺省回退自身可执行文件）
 func apiAgentBin(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
+	// <name>.sig：ed25519 签名（原始 64 字节），安装脚本用
+	// openssl 验签；签名对象 (版本+名+SHA256) 见 signing.go。
+	if strings.HasSuffix(name, ".sig") {
+		binName := strings.TrimSuffix(name, ".sig")
+		if !agentBinName.MatchString(binName) {
+			writeJSON(w, 404, map[string]any{"error": "未知二进制"})
+			return
+		}
+		parts := strings.Split(binName, "-")
+		st := verifyAgentBin(parts[1], parts[2])
+		if !st.OK {
+			writeJSON(w, 503, map[string]any{"error": "托管 Agent 二进制与主程序版本不一致，已暂停下载"})
+			return
+		}
+		sigB64, err := signAgentBin(version, binName, st.SHA256)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": "签名失败: " + err.Error()})
+			return
+		}
+		sig, _ := base64.StdEncoding.DecodeString(sigB64)
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Cache-Control", "no-store")
+		_, _ = w.Write(sig)
+		return
+	}
 	if !agentBinName.MatchString(name) {
 		writeJSON(w, 404, map[string]any{"error": "未知二进制"})
 		return
@@ -309,8 +388,16 @@ func apiAgentInstall(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 503, map[string]any{"error": agentBinWarning()})
 		return
 	}
+	pubPEM, err := signingPublicKeyPEM()
+	if err != nil {
+		writeJSON(w, 500, map[string]any{"error": "签名密钥不可用: " + err.Error()})
+		return
+	}
+	pubB64, _ := signingPublicKey()
 	script := strings.ReplaceAll(agentInstallScript, "__BASE__", base)
 	script = strings.ReplaceAll(script, "__VERSION__", version)
+	script = strings.ReplaceAll(script, "__PUBKEY_PEM__", strings.TrimSpace(pubPEM))
+	script = strings.ReplaceAll(script, "__PUBKEY_B64__", pubB64)
 	for _, s := range agentBinStatuses() {
 		ph := "__SHA_" + strings.ToUpper(strings.ReplaceAll(strings.TrimPrefix(s.Name, "tesen-"), "-", "_")) + "__"
 		script = strings.ReplaceAll(script, ph, s.SHA256)
@@ -446,6 +533,29 @@ verify_sha() {
   if [ "$_got" != "$_want" ]; then echo "SHA256 校验失败，拒绝安装" >&2; rm -f "$_file"; exit 1; fi
   echo "SHA256 校验通过"
 }
+# 发布签名校验（ed25519）：签名对象为 版本+二进制名+SHA256，
+# 公钥由主节点生成脚本时嵌入。SHA 与二进制同通道下发，签名
+# 才是防中间人替换的依据；验不过或无 openssl 一律拒绝安装。
+# 首次安装的脚本本身经 http 下发，公钥指纹请与主节点页面核对。
+PUBKEY_PEM='__PUBKEY_PEM__'
+verify_sig() {
+  _name="$1"; _sha="$2"
+  _ossl="${OPENSSL_BIN:-openssl}"
+  if ! command -v "$_ossl" >/dev/null 2>&1; then
+    echo "无 openssl，无法验签，拒绝安装（请先安装 openssl 后重跑）" >&2; exit 1
+  fi
+  _tmpd="$(mktemp -d)"
+  printf '%s\n' "$PUBKEY_PEM" > "$_tmpd/pub.pem"
+  printf 'tesen-agent-v1\n__VERSION__\n%s\n%s\n' "$_name" "$_sha" > "$_tmpd/msg"
+  if ! curl -fsSL "$BASE/agent-bin/$_name.sig" -o "$_tmpd/sig"; then
+    echo "下载签名失败，拒绝安装" >&2; rm -rf "$_tmpd"; exit 1
+  fi
+  if ! "$_ossl" pkeyutl -verify -pubin -inkey "$_tmpd/pub.pem" -rawin -in "$_tmpd/msg" -sigfile "$_tmpd/sig" >/dev/null 2>&1; then
+    echo "签名校验失败，拒绝安装" >&2; rm -rf "$_tmpd"; exit 1
+  fi
+  rm -rf "$_tmpd"
+  echo "签名校验通过"
+}
 if [ -z "$TOKEN" ]; then echo "用法: install.sh <令牌> [docker]" >&2; exit 1; fi
 if [ "$(id -u)" != "0" ]; then echo "请用 root 运行" >&2; exit 1; fi
 case "$(uname -m)" in
@@ -457,6 +567,7 @@ case "$ARCH" in amd64) SHA_LINUX="__SHA_LINUX_AMD64__"; SHA_DARWIN="__SHA_DARWIN
 echo "下载 Tesen Agent ($ARCH) ..."
 curl -fsSL "$BASE/agent-bin/tesen-linux-$ARCH" -o /usr/local/bin/tesen-agent.tmp
 verify_sha /usr/local/bin/tesen-agent.tmp "$SHA_LINUX"
+verify_sig "tesen-linux-$ARCH" "$SHA_LINUX"
 chmod +x /usr/local/bin/tesen-agent.tmp
 mv /usr/local/bin/tesen-agent.tmp /usr/local/bin/tesen-agent
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -464,6 +575,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
   mkdir -p /usr/local/bin /usr/local/etc
   curl -fsSL "$BASE/agent-bin/tesen-darwin-$ARCH" -o /usr/local/bin/tesen-agent.tmp
   verify_sha /usr/local/bin/tesen-agent.tmp "$SHA_DARWIN"
+  verify_sig "tesen-darwin-$ARCH" "$SHA_DARWIN"
   chmod +x /usr/local/bin/tesen-agent.tmp
   mv /usr/local/bin/tesen-agent.tmp /usr/local/bin/tesen-agent
   umask 077
@@ -471,6 +583,7 @@ if [ "$(uname -s)" = "Darwin" ]; then
 AGENT_MODE=1
 AGENT_TOKEN=$TOKEN
 AGENT_MAIN_URL=$BASE
+AGENT_SIGNING_PUBKEY=__PUBKEY_B64__
 ADDR=:8420
 SELF_NAME=tesen-agent
 EOF
@@ -484,6 +597,7 @@ EOF
 <key>AGENT_MODE</key><string>1</string>
 <key>AGENT_TOKEN</key><string>$TOKEN</string>
 <key>AGENT_MAIN_URL</key><string>$BASE</string>
+<key>AGENT_SIGNING_PUBKEY</key><string>__PUBKEY_B64__</string>
 <key>ADDR</key><string>:8420</string>
 <key>SELF_NAME</key><string>tesen-agent</string>
 </dict>
@@ -516,6 +630,7 @@ cat > /etc/tesen-agent.env <<EOF
 AGENT_MODE=1
 AGENT_TOKEN=$TOKEN
 AGENT_MAIN_URL=$BASE
+AGENT_SIGNING_PUBKEY=__PUBKEY_B64__
 ADDR=:8420
 SELF_NAME=tesen-agent
 EOF
@@ -1083,6 +1198,15 @@ func monthSnapshot(key string) (string, uint64, uint64, bool) {
 func trafficOut(key string, rx, tx uint64) map[string]any {
 	now := time.Now()
 	trafficMu.Lock()
+	// 界限 map 大小（C组）：节点删除后采样点残留，条目多
+	// 时扫超 7 天未更新的（速率计算本就只认 1 小时内）。
+	if len(trafficSamples) >= 256 {
+		for k, smp := range trafficSamples {
+			if now.Sub(smp.at) > 7*24*time.Hour {
+				delete(trafficSamples, k)
+			}
+		}
+	}
 	prev, had := trafficSamples[key]
 	trafficSamples[key] = trafficSample{rx, tx, now}
 	trafficMu.Unlock()
@@ -1244,8 +1368,13 @@ func findNode(id string) (node, bool) {
 	return node{}, false
 }
 
-// nodeClient：调用远程 Agent 的 HTTP 客户端
+// nodeClient：调用远程 Agent 的 HTTP 客户端（常规接口 8 秒）
 var nodeClient = &http.Client{Timeout: 8 * time.Second}
+
+// nodeLongClient：更新推送专用——Agent 下载+验签+自检在
+// 响应前同步完成，慢链路可达数分钟；此前共用 8 秒 client
+// 与推送侧 3 分钟 ctx 冲突，推送必超时误报（A组竞态修复）。
+var nodeLongClient = &http.Client{Timeout: 5 * time.Minute}
 
 // nodeCall：调用远程 Agent 接口（带令牌）
 func nodeCall(ctx context.Context, n node, method, path string) (int, []byte, error) {
@@ -1267,8 +1396,7 @@ func nodeCall(ctx context.Context, n node, method, path string) (int, []byte, er
 	return resp.StatusCode, raw, err
 }
 
-// nodeCallBody：调用远程 Agent 接口（带令牌+JSON body）
-func nodeCallBody(ctx context.Context, n node, method, path string, body []byte) (int, []byte, error) {
+func nodeCallBodyClient(ctx context.Context, client *http.Client, n node, method, path string, body []byte) (int, []byte, error) {
 	tok, err := tgDecrypt(n.TokenEnc)
 	if err != nil {
 		return 0, nil, fmt.Errorf("节点令牌解密失败")
@@ -1280,7 +1408,7 @@ func nodeCallBody(ctx context.Context, n node, method, path string, body []byte)
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := nodeClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -1344,36 +1472,87 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		nodesMu.Unlock()
+		clearNodesProbeCache()
 		auditOK("node.add", n.Name)
 		writeJSON(w, 200, map[string]any{"ok": true, "id": n.ID})
 		return
 	}
-	// GET: list with live status (no token echoed)
+	// GET: list with live status (no token echoed). Probe
+	// results are cached 4s with singleflight (B8,
+	// 2026-12-25): the node page polls every 5s and every
+	// poll used to fan out to every Agent; multiple tabs
+	// multiplied that. Local meta/traffic stay per-request
+	// fresh; node edits clear the cache.
 	nodesMu.Lock()
 	snapshot := append([]node(nil), nodes...)
 	nodesMu.Unlock()
-	type out struct {
-		ID      string         `json:"id"`
-		Name    string         `json:"name"`
-		Addr    string         `json:"addr"`
-		Online  bool           `json:"online"`
-		Status  map[string]any `json:"status,omitempty"`
-		Error   string         `json:"error,omitempty"`
-		Meta    map[string]any `json:"meta"`
-		Traffic map[string]any `json:"traffic,omitempty"`
+	results := probeNodesCached(snapshot)
+	local := map[string]any{"meta": localMetaSnapshot().out()}
+	if t := localTrafficOut(); t != nil {
+		local["traffic"] = t
 	}
-	results := make([]out, len(snapshot))
+	writeJSON(w, 200, map[string]any{"nodes": results, "local": local, "version": version,
+		"agent_bin_ok": agentBinsOK(), "agent_bin_warning": agentBinWarning()})
+}
+
+type nodeOut struct {
+	ID      string         `json:"id"`
+	Name    string         `json:"name"`
+	Addr    string         `json:"addr"`
+	Online  bool           `json:"online"`
+	Status  map[string]any `json:"status,omitempty"`
+	Error   string         `json:"error,omitempty"`
+	Meta    map[string]any `json:"meta"`
+	Traffic map[string]any `json:"traffic,omitempty"`
+}
+
+var nodesProbeCache struct {
+	sync.Mutex
+	at      time.Time
+	key     string
+	results []nodeOut
+}
+
+const nodesProbeTTL = 4 * time.Second
+
+func clearNodesProbeCache() {
+	nodesProbeCache.Lock()
+	nodesProbeCache.at = time.Time{}
+	nodesProbeCache.results = nil
+	nodesProbeCache.Unlock()
+}
+
+// probeNodesCached fans out to every Agent at most once per
+// TTL; concurrent callers wait on the mutex and share the
+// fresh result (singleflight).
+func probeNodesCached(snapshot []node) []nodeOut {
+	var kb strings.Builder
+	for _, n := range snapshot {
+		kb.WriteString(n.ID)
+		kb.WriteByte('|')
+		kb.WriteString(n.Addr)
+		kb.WriteByte(';')
+	}
+	key := kb.String()
+	nodesProbeCache.Lock()
+	defer nodesProbeCache.Unlock()
+	if nodesProbeCache.results != nil && nodesProbeCache.key == key &&
+		time.Since(nodesProbeCache.at) < nodesProbeTTL {
+		return nodesProbeCache.results
+	}
+	results := make([]nodeOut, len(snapshot))
 	var wg sync.WaitGroup
 	for i, n := range snapshot {
 		wg.Add(1)
 		go func(i int, n node) {
 			defer wg.Done()
-			o := out{ID: n.ID, Name: n.Name, Addr: n.Addr, Meta: n.nodeMeta.out()}
-			vctx, vcancel := context.WithTimeout(r.Context(), 6*time.Second)
+			o := nodeOut{ID: n.ID, Name: n.Name, Addr: n.Addr, Meta: n.nodeMeta.out()}
+			// Background context: one client disconnecting
+			// must not poison the shared cache with errors.
+			vctx, vcancel := context.WithTimeout(context.Background(), 6*time.Second)
 			code, raw, err := nodeCall(vctx, n, "GET", "/agent/status")
 			vcancel()
 			if err != nil {
-				// Trim the noisy `Get "url":` prefix for display.
 				msg := err.Error()
 				if i := strings.Index(msg, `": `); i >= 0 {
 					msg = msg[i+3:]
@@ -1384,8 +1563,6 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 			} else {
 				o.Online = true
 				_ = json.Unmarshal(raw, &o.Status)
-				// Traffic only if the agent reports it (old
-				// agents don't; UI says upgrade to see it).
 				if rxF, ok1 := o.Status["net_rx"].(float64); ok1 {
 					if txF, ok2 := o.Status["net_tx"].(float64); ok2 {
 						o.Traffic = trafficOut("node:"+n.ID, uint64(rxF), uint64(txF))
@@ -1396,12 +1573,10 @@ func apiNodes(w http.ResponseWriter, r *http.Request) {
 		}(i, n)
 	}
 	wg.Wait()
-	local := map[string]any{"meta": localMetaSnapshot().out()}
-	if t := localTrafficOut(); t != nil {
-		local["traffic"] = t
-	}
-	writeJSON(w, 200, map[string]any{"nodes": results, "local": local, "version": version,
-		"agent_bin_ok": agentBinsOK(), "agent_bin_warning": agentBinWarning()})
+	nodesProbeCache.at = time.Now()
+	nodesProbeCache.key = key
+	nodesProbeCache.results = results
+	return results
 }
 
 // ---------- node meta edit / renew / expiry reminder ----------
@@ -1480,6 +1655,7 @@ func apiNodeMeta(w http.ResponseWriter, r *http.Request) {
 				writeJSON(w, 500, map[string]any{"error": "节点落盘失败: " + err.Error()})
 				return
 			}
+			clearNodesProbeCache()
 			writeJSON(w, 200, map[string]any{"ok": true, "name": nodes[i].Name, "meta": m.out()})
 			return
 		}
@@ -1680,6 +1856,7 @@ func apiNodeDelete(w http.ResponseWriter, r *http.Request) {
 			delete(monthData, "node:"+id)
 			saveMonthLocked(true)
 			monthMu.Unlock()
+			clearNodesProbeCache()
 			auditOK("node.delete", removed.Name)
 			writeJSON(w, 200, map[string]any{"ok": true})
 			return
@@ -1992,7 +2169,6 @@ var (
 	alertMu   sync.Mutex
 	alertLast = map[string]time.Time{} // key -> last notified
 	alertOver = map[string]time.Time{} // key -> first over-threshold time
-	healthWas = map[string]string{}    // container -> last state/health
 )
 
 // alertSustained：持续超阈值判定（连续超阈值满 3 分钟才返回 true，
@@ -2002,9 +2178,31 @@ func alertSustained(key string, over bool) bool {
 }
 
 // alertSustainedDur：同 alertSustained，持续时长可调（整机紧急告警用 1 分钟）
+// sweepAlertMapsLocked：界限告警状态 map（C组）。调用方
+// 持 alertMu。alertLast 冷却最长 2 小时，超 24 小时的
+// 条目无用；alertOver 是持续计时，超 1 小时未更新的
+// （容器消失/巡检中断）清掉。只在条目多时扫，摊薄成本。
+func sweepAlertMapsLocked(now time.Time) {
+	if len(alertLast) >= 256 {
+		for k, t := range alertLast {
+			if now.Sub(t) > 24*time.Hour {
+				delete(alertLast, k)
+			}
+		}
+	}
+	if len(alertOver) >= 256 {
+		for k, t := range alertOver {
+			if now.Sub(t) > time.Hour {
+				delete(alertOver, k)
+			}
+		}
+	}
+}
+
 func alertSustainedDur(key string, over bool, dur time.Duration) bool {
 	alertMu.Lock()
 	defer alertMu.Unlock()
+	sweepAlertMapsLocked(time.Now())
 	if !over {
 		delete(alertOver, key)
 		return false
@@ -2035,6 +2233,7 @@ func alertOnceCooldown(key, text string, cooldown time.Duration) {
 		return
 	}
 	alertMu.Lock()
+	sweepAlertMapsLocked(time.Now())
 	if time.Since(alertLast[key]) < cooldown {
 		alertMu.Unlock()
 		return
@@ -2046,50 +2245,13 @@ func alertOnceCooldown(key, text string, cooldown time.Duration) {
 
 // 整机 CPU 采样（/proc/stat 为宿主机口径，容器内读到的也是整机）：
 // 守线默认 26%（商家封禁线整机 29%）：守线-1 预警、守线+2 紧急，随设置平移。
-var (
-	hostCPUMu       sync.Mutex
-	hostPrevTotal   uint64
-	hostPrevIdle    uint64
-	hostCPUInitDone bool
-)
+// 与状态页共用 cpuSampler 实现，实例独立（巡检每分钟一次，
+// 基准不被状态页的高频采样冲掉）。
+var hostCPUSampler cpuSampler
 
-// hostCPUPercent：距上次采样（巡检每分钟一次）的整机 CPU 占用 %；
+// hostCPUPercent：距上次巡检采样的整机 CPU 占用 %；
 // 首次采样无基准返回 ok=false。
-func hostCPUPercent() (float64, bool) {
-	b, err := os.ReadFile("/proc/stat")
-	if err != nil {
-		return 0, false
-	}
-	line := strings.SplitN(string(b), "\n", 2)[0]
-	f := strings.Fields(line)
-	if len(f) < 6 || f[0] != "cpu" {
-		return 0, false
-	}
-	var total, idle uint64
-	for i, v := range f[1:] {
-		n, err := strconv.ParseUint(v, 10, 64)
-		if err != nil {
-			return 0, false
-		}
-		total += n
-		if i == 3 || i == 4 { // idle + iowait
-			idle += n
-		}
-	}
-	hostCPUMu.Lock()
-	defer hostCPUMu.Unlock()
-	if !hostCPUInitDone {
-		hostPrevTotal, hostPrevIdle, hostCPUInitDone = total, idle, true
-		return 0, false
-	}
-	dTotal := total - hostPrevTotal
-	dIdle := idle - hostPrevIdle
-	hostPrevTotal, hostPrevIdle = total, idle
-	if dTotal == 0 {
-		return 0, false
-	}
-	return 100 * (1 - float64(dIdle)/float64(dTotal)), true
-}
+func hostCPUPercent() (float64, bool) { return hostCPUSampler.pct(0) }
 
 // alertLoop：资源告警+健康巡检后台循环（每分钟）
 // B1：整机守线与容器告警开关独立；容器启动后 30 分钟观察期降级
@@ -2130,28 +2292,70 @@ func alertLoop() {
 			continue
 		}
 		dockerHealthNote(nil)
+		// Bounded-concurrency probe collection (B8,
+		// 2026-12-25): inspect+stats used to run serially
+		// under one shared 50s context, so a few slow
+		// containers starved the rest of the patrol. Probe
+		// in parallel (sem 4, per-container 10s), then
+		// evaluate alert state serially below.
+		type alertProbe struct {
+			health      string
+			cpuLimit    float64 // cores, 0 = unlimited
+			memLimitCfg int64
+			startedAt   time.Time
+			inspectErr  error
+			cpu         float64
+			memUsed     uint64
+			memLimitH   uint64
+			statsErr    error
+		}
+		probes := make([]alertProbe, len(list))
+		sem := make(chan struct{}, 4)
+		var pwg sync.WaitGroup
+		for i, c := range list {
+			pwg.Add(1)
+			go func(i int, c containerListItem) {
+				defer pwg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				pctx, pcancel := context.WithTimeout(ctx, 10*time.Second)
+				defer pcancel()
+				var pr alertProbe
+				if ci, _, err := inspect(pctx, c.ID); err != nil {
+					pr.inspectErr = err
+				} else {
+					if ci.State.Health != nil {
+						pr.health = ci.State.Health.Status
+					}
+					pr.cpuLimit = float64(ci.HostConfig.NanoCpus) / 1e9
+					pr.memLimitCfg = ci.HostConfig.Memory
+					pr.startedAt, _ = time.Parse(time.RFC3339Nano, ci.State.StartedAt)
+				}
+				if c.State == "running" {
+					pr.cpu, pr.memUsed, pr.memLimitH, _, _, _, _, pr.statsErr =
+						containerStatsErr(pctx, c.ID)
+				}
+				probes[i] = pr
+			}(i, c)
+		}
+		pwg.Wait()
 		seenNames := map[string]bool{}
-		for _, c := range list {
+		for i, c := range list {
 			name := containerName(c)
 			seenNames[name] = true
-			health := ""
-			var cpuLimit float64 // cores, 0 = unlimited
-			var memLimitCfg int64
-			var startedAt time.Time
-			if ci, _, err := inspect(ctx, c.ID); err == nil {
-				if ci.State.Health != nil {
-					health = ci.State.Health.Status
-				}
-				cpuLimit = float64(ci.HostConfig.NanoCpus) / 1e9
-				memLimitCfg = ci.HostConfig.Memory
-				startedAt, _ = time.Parse(time.RFC3339Nano, ci.State.StartedAt)
-			}
+			pr := probes[i]
+			health, cpuLimit, memLimitCfg, startedAt :=
+				pr.health, pr.cpuLimit, pr.memLimitCfg, pr.startedAt
+			healthKnown := pr.inspectErr == nil
 			stateKey := c.State + "/" + health
 			alertMu.Lock()
-			healthWas[name] = stateKey
 			wasHealthAlerted := healthAlerted[name]
 			alertMu.Unlock()
-			bad := c.State == "dead" || c.State == "restarting" || health == "unhealthy"
+			// Inspect failure means health is unknown, not
+			// recovered: never clear a health alert or send
+			// a recovery notice on missing data (B8).
+			bad := c.State == "dead" || c.State == "restarting" ||
+				(healthKnown && health == "unhealthy")
 			if bad {
 				alertMu.Lock()
 				healthAlerted[name] = stateKey
@@ -2162,7 +2366,7 @@ func alertLoop() {
 				}
 				alertOnce("health:"+name+stateKey,
 					fmt.Sprintf("⚠ Tesen 健康巡检：容器 %s 状态 %s（健康 %s）%s，整机 CPU %.1f%%", name, c.State, health, up, hostPct))
-			} else if wasHealthAlerted != "" && c.State == "running" {
+			} else if wasHealthAlerted != "" && c.State == "running" && healthKnown {
 				alertMu.Lock()
 				delete(healthAlerted, name)
 				alertMu.Unlock()
@@ -2175,7 +2379,15 @@ func alertLoop() {
 				episodeForget(name)
 				continue
 			}
-			cpu, memUsed, memLimitHost, _, _, _, _ := containerStats(ctx, c.ID)
+			// Stats/inspect failure: skip resource evaluation
+			// WITHOUT clearing the sustained timers — zero
+			// values from a failed probe used to reset the
+			// 3-minute over-threshold clock every hiccup, so
+			// the alert could never fire (B8).
+			if pr.statsErr != nil || pr.inspectErr != nil {
+				continue
+			}
+			cpu, memUsed, memLimitHost := pr.cpu, pr.memUsed, pr.memLimitH
 			eff, basis := cpu, "单核口径（无上限）"
 			if cpuLimit > 0 {
 				eff = cpu / cpuLimit
@@ -2221,7 +2433,8 @@ func alertLoop() {
 						name, memPct, memBasis, s.AlertMemPct, alertContextText(ep, hostPct)))
 			}
 		}
-		// 容器已删除：清观察/健康状态
+		// 容器已删除：清观察/健康/告警状态（C组：healthAlerted
+		// 与 alertLast/alertOver 的容器键以前只增不删）
 		episodeMu.Lock()
 		for name := range episodes {
 			if !seenNames[name] {
@@ -2229,6 +2442,36 @@ func alertLoop() {
 			}
 		}
 		episodeMu.Unlock()
+		alertMu.Lock()
+		for name := range healthAlerted {
+			if !seenNames[name] {
+				delete(healthAlerted, name)
+			}
+		}
+		for _, m := range []map[string]time.Time{alertLast, alertOver} {
+			for k := range m {
+				for _, pfx := range []string{"cpu:", "mem:", "health:"} {
+					if strings.HasPrefix(k, pfx) {
+						rest := strings.TrimPrefix(k, pfx)
+						// health 键为 name+stateKey，无分隔符：
+						// 任一现存容器名是其前缀即保留。
+						keep := seenNames[rest]
+						if !keep && pfx == "health:" {
+							for n := range seenNames {
+								if strings.HasPrefix(rest, n) {
+									keep = true
+									break
+								}
+							}
+						}
+						if !keep {
+							delete(m, k)
+						}
+					}
+				}
+			}
+		}
+		alertMu.Unlock()
 		cancel()
 		nodeOfflineCheck()
 		diskAlertCheck(s)

@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -259,8 +258,27 @@ func notify(text string) { notifyKind(text, false) }
 
 // alertNotify: resource/health alerts. The webhook fires whenever
 // one is configured — update_notify does not gate alerts (P2-9).
+// Sent asynchronously with bounded concurrency (B8,
+// 2026-12-25): TG+webhook can block 15s+, and the alert
+// patrol used to stall serially behind every notification.
+// Update notices (notify) stay synchronous — callers report
+// their outcome. Overflow beyond the bound is dropped with a
+// log line rather than queued unboundedly behind a dead
+// webhook.
 // alertNotify：发送告警类通知（不受更新通知开关限制）
-func alertNotify(text string) { notifyKind(text, true) }
+var alertNotifySem = make(chan struct{}, 4)
+
+func alertNotify(text string) {
+	select {
+	case alertNotifySem <- struct{}{}:
+		go func() {
+			defer func() { <-alertNotifySem }()
+			notifyKind(text, true)
+		}()
+	default:
+		log.Printf("notify dropped (queue full): %s", text)
+	}
+}
 
 // notifyKind：通知分发：按类型走 TG 与 webhook
 func notifyKind(text string, isAlert bool) {
@@ -390,6 +408,23 @@ func autoUpdateLoop() {
 	}
 }
 
+// autoUpdateMissing：自动更新名单里已不存在的容器名
+// （删除/改名），排序后返回。
+func autoUpdateMissing(names []string, list []containerListItem) []string {
+	seen := map[string]bool{}
+	for _, c := range list {
+		seen[containerName(c)] = true
+	}
+	var missing []string
+	for _, n := range names {
+		if !seen[n] {
+			missing = append(missing, n)
+		}
+	}
+	sort.Strings(missing)
+	return missing
+}
+
 // runAutoUpdate returns true only when every target succeeded
 // (or needed no update / was skipped). attempt is today's try
 // number; failure notifications go out only on the first and the
@@ -410,7 +445,11 @@ func runAutoUpdate(s appSettings, attempt int) bool {
 	for _, n := range s.AutoUpdateNames {
 		want[n] = true
 	}
+	// 名单里的容器已删除/改名：以前静默算成功，名单永远
+	// 残留。现在计数、从名单清除并通知一次（C组）。
+	missing := autoUpdateMissing(s.AutoUpdateNames, list)
 	var done, failed, prune []string
+	prune = append(prune, missing...)
 	for _, c := range list {
 		name := containerName(c)
 		if !want[name] || name == selfName {
@@ -487,6 +526,12 @@ func runAutoUpdate(s appSettings, attempt int) bool {
 		filters := url.QueryEscape(`{"dangling":{"true":true}}`)
 		_, _, _ = dockerDo(ctx, "POST", "/images/prune?filters="+filters, nil)
 	}
+	if len(missing) > 0 {
+		log.Printf("auto-update: 名单容器不存在（已删除/改名），移除 %d 个: %s",
+			len(missing), strings.Join(missing, ", "))
+		notify(fmt.Sprintf("Tesen 自动更新名单清理：%d 个容器已不存在（删除/改名），已从名单移除: %s",
+			len(missing), strings.Join(missing, ", ")))
+	}
 	if len(done) > 0 {
 		notify("Tesen 自动更新完成: " + strings.Join(done, ", "))
 	}
@@ -553,21 +598,11 @@ func apiSystem(w http.ResponseWriter, r *http.Request) {
 		"images": info.Images, "docker_version": info.ServerVersion,
 		"os": info.OperatingSystem, "version": version,
 	}
-	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
-		if f := strings.Fields(string(raw)); len(f) >= 3 {
-			out["loadavg"] = strings.Join(f[:3], " ")
-		}
+	if load, ok := procLoadavg(); ok {
+		out["loadavg"] = load
 	}
-	if raw, err := os.ReadFile("/proc/meminfo"); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(line, "MemAvailable:") {
-				f := strings.Fields(line)
-				if len(f) >= 2 {
-					kb, _ := strconv.ParseInt(f[1], 10, 64)
-					out["mem_available"] = kb * 1024
-				}
-			}
-		}
+	if _, avail, ok := procMem(); ok {
+		out["mem_available"] = avail
 	}
 	var st syscall.Statfs_t
 	if err := syscall.Statfs(stackDir, &st); err == nil {
@@ -1073,7 +1108,7 @@ func apiFileOp(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, 400, map[string]any{"error": "父目录不存在"})
 			return
 		}
-		perm := os.FileMode(0o644)
+		perm := os.FileMode(0o600) // 新建文件默认 0600（可能含密钥的 compose/env）
 		if fi, err := os.Stat(p); err == nil {
 			if fi.IsDir() {
 				writeJSON(w, 400, map[string]any{"error": "目标是目录"})
@@ -1089,7 +1124,7 @@ func apiFileOp(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-		if err := os.WriteFile(p, []byte(body.Content), perm); err != nil {
+		if err := writeFileSync(p, []byte(body.Content), perm); err != nil { // 原子写：崩溃不留半截文件
 			writeJSON(w, 502, map[string]any{"error": err.Error()})
 			return
 		}

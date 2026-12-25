@@ -68,6 +68,17 @@ type tgPending struct {
 	Expiry time.Time
 }
 
+// sweepTgPendLocked：清过期未点确认的 TG 待确认项（C组，
+// 以前只在点击时删，没点的永久残留）。调用方持 tgPendMu。
+func sweepTgPendLocked() {
+	now := time.Now()
+	for k, p := range tgPend {
+		if now.After(p.Expiry) {
+			delete(tgPend, k)
+		}
+	}
+}
+
 // tgFile：TG 配置文件路径
 func tgFile() string { return filepath.Join(dataDir, "tg.json") }
 
@@ -503,6 +514,7 @@ func tgHandle(u tgUpdate) {
 		}
 		key := randHex(6)
 		tgPendMu.Lock()
+		sweepTgPendLocked()
 		tgPend[key] = tgPending{Action: action, Name: name, ID: id, Expiry: time.Now().Add(2 * time.Minute)}
 		tgPendMu.Unlock()
 		warn := ""
@@ -617,6 +629,7 @@ func tgCheckUpdates(chatID int64) {
 	rows := [][]map[string]string{}
 	allKey := randHex(6)
 	tgPendMu.Lock()
+	sweepTgPendLocked()
 	tgPend[allKey] = tgPending{Action: "update_all", Names: names, Expiry: time.Now().Add(10 * time.Minute)}
 	for _, n := range names {
 		k := randHex(6)
@@ -944,50 +957,6 @@ func tgLogsText(q, tail string) string {
 		return name + " 无日志"
 	}
 	return name + " 最近 " + tail + " 行：\n" + logs
-}
-
-// tgUpdateText：生成 TG 更新检查文案
-func tgUpdateText() string {
-	rec := &fakeRW{header: http.Header{}}
-	req, _ := http.NewRequest("POST", "/api/images/check-updates", nil)
-	apiCheckUpdates(rec, req)
-	if rec.code != 200 {
-		return "❌ 检查更新失败：Docker 不可达或镜像列表读取失败"
-	}
-	var out struct {
-		Results []struct {
-			Ref    string `json:"ref"`
-			Status string `json:"status"`
-			Detail string `json:"detail"`
-		} `json:"results"`
-	}
-	_ = json.Unmarshal(rec.body.Bytes(), &out)
-	var updates, skipped, unknown []string
-	latest := 0
-	for _, r := range out.Results {
-		switch r.Status {
-		case "update":
-			updates = append(updates, r.Ref)
-		case "latest":
-			latest++
-		case "skipped":
-			skipped = append(skipped, r.Ref)
-		case "unknown":
-			unknown = append(unknown, r.Ref+"（"+r.Detail+"）")
-		}
-	}
-	if len(updates) == 0 {
-		msg := fmt.Sprintf("✅ 无可用更新：%d 个远程镜像已是最新", latest)
-		if len(skipped) > 0 {
-			msg += fmt.Sprintf("；跳过 %d 个本地构建镜像（无远程仓库）：%s", len(skipped), strings.Join(skipped, "、"))
-		}
-		if len(unknown) > 0 {
-			msg += fmt.Sprintf("；%d 个远程查询失败：%s", len(unknown), strings.Join(unknown, "、"))
-		}
-		return msg
-	}
-	return fmt.Sprintf("有更新 %d 个：\n%s\n（%d 个已最新）到 8420 镜像页拉取重建。",
-		len(updates), strings.Join(updates, "\n"), latest)
 }
 
 // ---------- settings API ----------

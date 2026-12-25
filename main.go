@@ -30,10 +30,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
 )
 
 // version：当前版本号
-const version = "0.7.47"
+const version = "0.7.50"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
@@ -53,6 +55,28 @@ var updMap = map[string]*updProgress{}
 func setProgress(key, name, stage, detail string, pct int, done bool, errStr string) {
 	updMu.Lock()
 	defer updMu.Unlock()
+	// 界限 map 大小（C组）：完成超 1 小时的进度条目扫除；
+	// 仍超上限时删最旧的已完成条目（进行中的不删）。
+	if len(updMap) >= 128 {
+		cutoff := time.Now().Add(-time.Hour).Unix()
+		for k, pr := range updMap {
+			if pr.Done && pr.Updated < cutoff {
+				delete(updMap, k)
+			}
+		}
+		for len(updMap) >= 512 {
+			oldestKey, oldestAt := "", int64(0)
+			for k, pr := range updMap {
+				if pr.Done && (oldestKey == "" || pr.Updated < oldestAt) {
+					oldestKey, oldestAt = k, pr.Updated
+				}
+			}
+			if oldestKey == "" {
+				break
+			}
+			delete(updMap, oldestKey)
+		}
+	}
 	if pct < 0 {
 		pct = 0
 	}
@@ -119,6 +143,77 @@ var (
 	loginFails = map[string][]time.Time{}
 )
 
+// loginLocked：IP 与用户名双维度限流（各 10 次/10 分钟）。
+// 只限 IP 时分布式换 IP 可绕；只限用户名时攻击者可把管理员
+// 锁在门外——双维度任一触发即锁，但成功登录清两维。
+func loginKeys(ip, username string) []string {
+	return []string{"ip|" + ip, "user|" + strings.ToLower(strings.TrimSpace(username))}
+}
+
+func loginLocked(ip, username string) bool {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	now := time.Now()
+	locked := false
+	for _, k := range loginKeys(ip, username) {
+		fails := loginFails[k][:0]
+		for _, t := range loginFails[k] {
+			if now.Sub(t) < 10*time.Minute {
+				fails = append(fails, t)
+			}
+		}
+		if len(fails) == 0 {
+			delete(loginFails, k)
+		} else {
+			loginFails[k] = fails
+		}
+		if len(fails) >= 10 {
+			locked = true
+		}
+	}
+	return locked
+}
+
+func loginRecordFailure(ip, username string) {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	// 界限 map 大小：用户名/IP 均攻击者可控，清过期后仍满则
+	// 不再记新 key（已锁的 key 保持锁定）。
+	if len(loginFails) >= 1024 {
+		cutoff := time.Now().Add(-10 * time.Minute)
+		for k, ts := range loginFails {
+			live := false
+			for _, t := range ts {
+				if t.After(cutoff) {
+					live = true
+					break
+				}
+			}
+			if !live {
+				delete(loginFails, k)
+			}
+		}
+	}
+	now := time.Now()
+	for _, k := range loginKeys(ip, username) {
+		if _, ok := loginFails[k]; !ok && len(loginFails) >= 4096 {
+			continue
+		}
+		loginFails[k] = append(loginFails[k], now)
+		if len(loginFails[k]) > 10 {
+			loginFails[k] = loginFails[k][len(loginFails[k])-10:]
+		}
+	}
+}
+
+func loginClear(ip, username string) {
+	loginMu.Lock()
+	defer loginMu.Unlock()
+	for _, k := range loginKeys(ip, username) {
+		delete(loginFails, k)
+	}
+}
+
 // authFile：认证数据文件路径
 func authFile() string { return filepath.Join(dataDir, "auth.json") }
 
@@ -156,7 +251,8 @@ func saveAuth(a *authState) error {
 	return atomicWriteFile(authFile(), raw, 0o600)
 }
 
-// hashPw：用盐值哈希管理员密码
+// hashPw：旧版盐值 SHA256x10万（仅兼容存量/旧备份校验，
+// 登录成功后透明重哈希为 bcrypt，不再新写）。
 func hashPw(salt, pw string) string {
 	h := sha256.Sum256([]byte(salt + "\x00" + pw))
 	// cheap stretching
@@ -164,6 +260,54 @@ func hashPw(salt, pw string) string {
 		h = sha256.Sum256(h[:])
 	}
 	return hex.EncodeToString(h[:])
+}
+
+// bcryptCost：与 Tesea 一致取 10。Tesen 容器 CPU 帽仅 0.04 核，
+// cost 12 登录要数秒；10 已远强于旧 SHA256 拉伸。
+const bcryptCost = 10
+
+// dummyBcryptHash：用户名不对/未初始化时也跑一次 bcrypt，
+// 防时序枚举账号。
+const dummyBcryptHash = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+
+func isBcryptHash(h string) bool {
+	return strings.HasPrefix(h, "$2a$") || strings.HasPrefix(h, "$2b$") ||
+		strings.HasPrefix(h, "$2y$")
+}
+
+// hashPwBcrypt：新密码一律 bcrypt 落盘。
+func hashPwBcrypt(pw string) (string, error) {
+	b, err := bcrypt.GenerateFromPassword([]byte(pw), bcryptCost)
+	return string(b), err
+}
+
+// verifyPw 校验密码（bcrypt 或旧 SHA256 格式）。无论哪种
+// 格式都恰好跑一次 bcrypt 比较（旧格式跑 dummy），使
+// 「用户名错/密码错/旧格式账号」时序不可区分。
+func verifyPw(a *authState, pw string) bool {
+	if a == nil {
+		_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(pw))
+		return false
+	}
+	if isBcryptHash(a.Hash) {
+		return bcrypt.CompareHashAndPassword([]byte(a.Hash), []byte(pw)) == nil
+	}
+	_ = bcrypt.CompareHashAndPassword([]byte(dummyBcryptHash), []byte(pw))
+	return subtle.ConstantTimeCompare(
+		[]byte(hashPw(a.Salt, pw)), []byte(a.Hash)) == 1
+}
+
+// validStoredHash：备份导入校验——bcrypt 或旧版 32 字节 hex。
+func validStoredHash(a *authState) bool {
+	if isBcryptHash(a.Hash) {
+		_, err := bcrypt.Cost([]byte(a.Hash))
+		return err == nil
+	}
+	if a.Salt == "" {
+		return false
+	}
+	hb, err := hex.DecodeString(a.Hash)
+	return err == nil && len(hb) == 32
 }
 
 // randHex：生成随机十六进制字符串（令牌/验证码用）
@@ -231,7 +375,7 @@ func authed(r *http.Request) bool {
 // refreshSessionIfNeeded：会话剩余不足 7 天时滑动续期
 func refreshSessionIfNeeded(w http.ResponseWriter, r *http.Request) {
 	if exp, ok := sessionExpiry(r); ok && time.Until(exp) < 7*24*time.Hour {
-		setSession(w)
+		setSession(w, r)
 	}
 }
 
@@ -513,9 +657,20 @@ type statsResp struct {
 
 // containerStats：查容器 CPU/内存/流量/磁盘 IO 实时占用
 func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, memLimit, netRx, netTx, blkRead, blkWrite uint64) {
+	cpuPct, memUsed, memLimit, netRx, netTx, blkRead, blkWrite, _ =
+		containerStatsErr(ctx, id)
+	return
+}
+
+// containerStatsErr is containerStats with the error surfaced:
+// the alert patrol must distinguish "stats failed" from
+// "usage is zero", or a Docker hiccup clears the sustained
+// over-threshold timers and the alert never fires (B8,
+// 2026-12-25).
+func containerStatsErr(ctx context.Context, id string) (cpuPct float64, memUsed, memLimit, netRx, netTx, blkRead, blkWrite uint64, err error) {
 	var st statsResp
 	if err := dockerJSON(ctx, "GET", "/containers/"+id+"/stats?stream=false", nil, &st); err != nil {
-		return 0, 0, 0, 0, 0, 0, 0
+		return 0, 0, 0, 0, 0, 0, 0, err
 	}
 	cpuDelta := float64(st.CPUStats.CPUUsage.TotalUsage) - float64(st.PreCPUStats.CPUUsage.TotalUsage)
 	sysDelta := float64(st.CPUStats.SystemCPUUsage) - float64(st.PreCPUStats.SystemCPUUsage)
@@ -542,7 +697,7 @@ func containerStats(ctx context.Context, id string) (cpuPct float64, memUsed, me
 			blkWrite += b.Value
 		}
 	}
-	return cpuPct, memUsed, st.MemoryStats.Limit, netRx, netTx, blkRead, blkWrite
+	return cpuPct, memUsed, st.MemoryStats.Limit, netRx, netTx, blkRead, blkWrite, nil
 }
 
 // apiContainers：接口：容器列表（含占用与 CPU 上限合计）
@@ -1325,7 +1480,7 @@ func recreateLockedInner(w http.ResponseWriter, r *http.Request) {
 	if createErr != nil || created.ID == "" {
 		err := createErr
 		if err == nil {
-			err = fmt.Errorf("Docker 未返回新容器 ID")
+			err = fmt.Errorf("docker 未返回新容器 ID")
 		}
 		rollback("创建失败: " + err.Error())
 		return
@@ -2106,6 +2261,7 @@ func main() {
 		return
 	}
 	loadAuth()
+	resumeSelfUpdateWatch()
 	checkAgentBinsStartup()
 	loadNodes()
 	loadSettings()
@@ -2119,7 +2275,7 @@ func main() {
 	go tgPollLoop()
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "service": "tesen", "agent_bin_ok": agentBinsOK()})
+		writeJSON(w, 200, map[string]any{"ok": true, "version": version, "service": "tesen", "agent_bin_ok": agentBinsOKCached()})
 	})
 	mux.HandleFunc("GET /api/auth/state", func(w http.ResponseWriter, r *http.Request) {
 		authMu.Lock()
@@ -2165,7 +2321,12 @@ func main() {
 			body.Username = "admin"
 		}
 		a := &authState{Username: body.Username, Salt: randHex(16), Secret: randHex(32)}
-		a.Hash = hashPw(a.Salt, body.Password)
+		h, err := hashPwBcrypt(body.Password)
+		if err != nil {
+			writeJSON(w, 500, map[string]any{"error": err.Error()})
+			return
+		}
+		a.Hash = h
 		if err := saveAuth(a); err != nil {
 			writeJSON(w, 500, map[string]any{"error": err.Error()})
 			return
@@ -2173,26 +2334,10 @@ func main() {
 		auth = a
 		sessionEpoch.Store(a.Epoch)
 		authSecret.Store(a.Secret)
-		setSession(w)
+		setSession(w, r)
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /api/auth/login", func(w http.ResponseWriter, r *http.Request) {
-		ip := clientIP(r)
-		loginMu.Lock()
-		now := time.Now()
-		fails := loginFails[ip][:0]
-		for _, t := range loginFails[ip] {
-			if now.Sub(t) < 10*time.Minute {
-				fails = append(fails, t)
-			}
-		}
-		loginFails[ip] = fails
-		locked := len(fails) >= 10
-		loginMu.Unlock()
-		if locked {
-			writeJSON(w, 429, map[string]any{"error": "尝试过多，10 分钟后再试"})
-			return
-		}
 		var body struct {
 			Username string `json:"username"`
 			Password string `json:"password"`
@@ -2200,21 +2345,49 @@ func main() {
 		if !readJSON(w, r, &body) {
 			return
 		}
+		ip := clientIP(r)
+		if loginLocked(ip, body.Username) {
+			writeJSON(w, 429, map[string]any{"error": "尝试过多，10 分钟后再试"})
+			return
+		}
 		authMu.Lock()
-		ok := auth != nil && (auth.Username == "" || strings.TrimSpace(body.Username) == auth.Username) && subtle.ConstantTimeCompare(
-			[]byte(hashPw(auth.Salt, body.Password)), []byte(auth.Hash)) == 1
+		userOK := auth != nil &&
+			(auth.Username == "" || strings.TrimSpace(body.Username) == auth.Username)
+		var snapshot *authState
+		if auth != nil {
+			cp := *auth
+			snapshot = &cp
+		}
 		authMu.Unlock()
+		// 用户名不对也跑一次 bcrypt（verifyPw 内 dummy），
+		// 防时序枚举；bcrypt 不在 authMu 内跑（0.04 核帽下
+		// 持锁数秒会堵死其它认证请求）。
+		ok := userOK && verifyPw(snapshot, body.Password)
+		if !userOK {
+			verifyPw(nil, body.Password)
+		}
 		if !ok {
-			loginMu.Lock()
-			loginFails[ip] = append(loginFails[ip], now)
-			loginMu.Unlock()
+			loginRecordFailure(ip, body.Username)
 			writeJSON(w, 401, map[string]any{"error": "账号或密码不对"})
 			return
 		}
-		loginMu.Lock()
-		delete(loginFails, ip)
-		loginMu.Unlock()
-		setSession(w)
+		loginClear(ip, body.Username)
+		// 透明重哈希：旧 SHA256 格式登录成功即升级 bcrypt。
+		if !isBcryptHash(snapshot.Hash) {
+			if h, err := hashPwBcrypt(body.Password); err == nil {
+				authMu.Lock()
+				if auth != nil && auth.Hash == snapshot.Hash {
+					auth.Hash = h
+					if err := saveAuth(auth); err != nil {
+						log.Printf("密码哈希升级落盘失败: %v", err)
+					} else {
+						log.Printf("管理员密码哈希已升级为 bcrypt")
+					}
+				}
+				authMu.Unlock()
+			}
+		}
+		setSession(w, r)
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /api/auth/logout", func(w http.ResponseWriter, r *http.Request) {
@@ -2227,7 +2400,7 @@ func main() {
 				return
 			}
 		}
-		http.SetCookie(w, &http.Cookie{Name: "td_session", Value: "", Path: "/", MaxAge: -1})
+		http.SetCookie(w, &http.Cookie{Name: "td_session", Value: "", Path: "/", MaxAge: -1, HttpOnly: true, SameSite: http.SameSiteLaxMode, Secure: cookieSecure(r)})
 		writeJSON(w, 200, map[string]any{"ok": true})
 	})
 	mux.HandleFunc("POST /api/auth/change-password", requireAuth(func(w http.ResponseWriter, r *http.Request) {
@@ -2244,8 +2417,18 @@ func main() {
 			return
 		}
 		authMu.Lock()
-		if auth == nil || subtle.ConstantTimeCompare(
-			[]byte(hashPw(auth.Salt, body.OldPassword)), []byte(auth.Hash)) != 1 {
+		var snapshot *authState
+		if auth != nil {
+			cp := *auth
+			snapshot = &cp
+		}
+		authMu.Unlock()
+		if !verifyPw(snapshot, body.OldPassword) {
+			writeJSON(w, 401, map[string]any{"error": "旧密码不对"})
+			return
+		}
+		authMu.Lock()
+		if auth == nil {
 			authMu.Unlock()
 			writeJSON(w, 401, map[string]any{"error": "旧密码不对"})
 			return
@@ -2256,8 +2439,19 @@ func main() {
 			auth.Username = u
 		}
 		if body.NewPassword != "" {
+			h, err := hashPwBcrypt(body.NewPassword)
+			if err != nil {
+				authMu.Unlock()
+				writeJSON(w, 500, map[string]any{"error": err.Error()})
+				return
+			}
 			auth.Salt = randHex(16)
-			auth.Hash = hashPw(auth.Salt, body.NewPassword)
+			auth.Hash = h
+		} else if !isBcryptHash(auth.Hash) {
+			// 只改用户名也顺手把旧格式升级（旧密码已验证）。
+			if h, err := hashPwBcrypt(body.OldPassword); err == nil {
+				auth.Hash = h
+			}
 		}
 		auth.Epoch++
 		sessionEpoch.Store(auth.Epoch)
@@ -2267,7 +2461,7 @@ func main() {
 			writeJSON(w, 500, map[string]any{"error": "落盘失败: " + err.Error()})
 			return
 		}
-		setSession(w) // fresh cookie for this browser only
+		setSession(w, r) // fresh cookie for this browser only
 		writeJSON(w, 200, map[string]any{"ok": true})
 	}))
 
@@ -2343,11 +2537,29 @@ func main() {
 	log.Fatal(srv.ListenAndServe())
 }
 
+// cookieSecure：Secure 属性按请求动态决定（对齐 Tesea）：
+// 直连 TLS 或反代 X-Forwarded-Proto=https 时置 Secure；
+// 局域网明文 http 保持 false，免得登录 Cookie 被浏览器丢弃。
+func cookieSecure(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if r.TLS != nil {
+		return true
+	}
+	proto := r.Header.Get("X-Forwarded-Proto")
+	if i := strings.IndexByte(proto, ','); i >= 0 {
+		proto = proto[:i]
+	}
+	return strings.EqualFold(strings.TrimSpace(proto), "https")
+}
+
 // setSession：写入登录会话 Cookie
-func setSession(w http.ResponseWriter) {
+func setSession(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name: "td_session", Value: sessionToken(), Path: "/",
 		HttpOnly: true, SameSite: http.SameSiteLaxMode,
+		Secure: cookieSecure(r),
 		MaxAge: 30 * 24 * 3600,
 	})
 }

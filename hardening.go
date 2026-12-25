@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -124,7 +125,9 @@ func verifyAgentBin(goos, arch string) agentBinStatus {
 	sum := sha256.Sum256(raw)
 	st.SHA256 = hex.EncodeToString(sum[:])
 	if goos == runtime.GOOS && arch == runtime.GOARCH {
-		out, err := exec.Command(path, "version").Output()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, path, "version").Output()
+		cancel()
 		if err == nil && strings.Contains(string(out), version) {
 			st.OK = true
 			return st
@@ -149,17 +152,37 @@ var (
 // agentBinStatuses：四架构校验结果（缓存 1 分钟，避免每次读 4 个二进制）。
 func agentBinStatuses() []agentBinStatus {
 	agentBinMu.Lock()
-	defer agentBinMu.Unlock()
 	if agentBinCache != nil && time.Since(agentBinCached) < time.Minute {
-		return agentBinCache
+		cached := agentBinCache
+		agentBinMu.Unlock()
+		return cached
 	}
+	agentBinMu.Unlock()
+	// 校验（读 4 个二进制+exec 自检）在锁外做：持锁 exec 会
+	// 堵住所有并发状态查询（healthz/节点页）。
 	out := make([]agentBinStatus, 0, len(agentBinCombos))
 	for _, c := range agentBinCombos {
 		out = append(out, verifyAgentBin(c[0], c[1]))
 	}
+	agentBinMu.Lock()
 	agentBinCache = out
 	agentBinCached = time.Now()
+	agentBinMu.Unlock()
 	return out
+}
+
+// agentBinsOKCached：只读缓存不触发校验（healthz 用，未登录
+// 请求不应触发读二进制+exec 的重活）。无缓存返回 true
+// （未知不报假警，启动校验会填缓存）。
+func agentBinsOKCached() bool {
+	agentBinMu.Lock()
+	defer agentBinMu.Unlock()
+	for _, s := range agentBinCache {
+		if !s.OK {
+			return false
+		}
+	}
+	return true
 }
 
 // agentBinsOK：全部四架构齐全且版本一致。
@@ -276,6 +299,26 @@ func reportRateOK(ip string) bool {
 	reportMu.Lock()
 	defer reportMu.Unlock()
 	now := time.Now()
+	// 界限 map 大小（C组）：IP 攻击者可控，条目多时先扫
+	// 过期键；扫完仍满则拒绝新 IP（限速 fail-closed，
+	// 已记录的 IP 不受影响）。
+	if len(reportTries) >= 1024 {
+		for k, ts := range reportTries {
+			live := false
+			for _, t := range ts {
+				if now.Sub(t) < time.Hour {
+					live = true
+					break
+				}
+			}
+			if !live {
+				delete(reportTries, k)
+			}
+		}
+	}
+	if _, ok := reportTries[ip]; !ok && len(reportTries) >= 4096 {
+		return false
+	}
 	kept := reportTries[ip][:0]
 	for _, t := range reportTries[ip] {
 		if now.Sub(t) < time.Hour {
