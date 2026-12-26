@@ -16,9 +16,9 @@ func TestVersionNewerTableAndJSSync(t *testing.T) {
 		a, b string
 		want bool
 	}{
-		{"0.7.50", "0.7.49", true},
-		{"0.7.49", "0.7.50", false},
-		{"0.7.50", "0.7.50", false},
+		{"0.7.51", "0.7.50", true},
+		{"0.7.50", "0.7.51", false},
+		{"0.7.51", "0.7.51", false},
 		{"1.0.0", "0.99.99", true},
 		{"0.10.57-dev", "0.10.56-dev", true}, // 前缀数字，与 JS parseInt 一致
 		{"0.10.56", "0.10.57-dev", false},

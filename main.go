@@ -35,7 +35,7 @@ import (
 )
 
 // version：当前版本号
-const version = "0.7.50"
+const version = "0.7.53"
 
 // 更新进度（容器更新/镜像拉取）：前端轮询显示进度条
 type updProgress struct {
